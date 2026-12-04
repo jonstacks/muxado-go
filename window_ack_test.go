@@ -50,6 +50,29 @@ func TestInboundBufferDefersAcks(t *testing.T) {
 	read(1, 1)
 }
 
+// Once the remote has sent FIN it will never use more window, so reading out
+// what it sent must not generate WNDINC frames.
+func TestInboundBufferNoAckAfterFin(t *testing.T) {
+	t.Parallel()
+	var b inboundBuffer
+	b.Init(1000)
+	if _, err := b.ReadFrom(bytes.NewReader(make([]byte, 600))); err != nil {
+		t.Fatal(err)
+	}
+	if n, ack, err := b.Read(make([]byte, 100)); n != 100 || ack != 0 || err != nil {
+		t.Fatalf("Read = %d, ack %d, %v", n, ack, err)
+	}
+	b.SetError(io.EOF) // FIN
+	for _, size := range []int{300, 200} {
+		if n, ack, err := b.Read(make([]byte, size)); n != size || ack != 0 || err != nil {
+			t.Fatalf("Read after FIN = %d, ack %d, %v; want %d, ack 0", n, ack, err, size)
+		}
+	}
+	if n, ack, err := b.Read(make([]byte, 1)); n != 0 || ack != 0 || err != io.EOF {
+		t.Fatalf("Read of drained buffer = %d, ack %d, %v; want EOF", n, ack, err)
+	}
+}
+
 // However reads and arrivals interleave, the remote must be credited with
 // exactly what was consumed, nothing may be held back once the buffer is
 // drained, and the amount held back must stay below the threshold.

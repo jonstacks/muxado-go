@@ -115,6 +115,8 @@ func (b *inboundBuffer) stopTimerLocked() {
 //
 //   - a sizeable fraction of the window has been consumed, so that a remote
 //     sending into a backlogged buffer keeps getting credit steadily.
+//
+// No credit is returned once the remote can no longer send on the stream.
 func (b *inboundBuffer) Read(p []byte) (n int, ack int, err error) {
 	b.mu.Lock()
 	for {
@@ -132,7 +134,11 @@ func (b *inboundBuffer) Read(p []byte) (n int, ack int, err error) {
 		if b.Len() != 0 {
 			n, err = b.Buffer.Read(p)
 			b.unacked += n
-			if b.Len() == 0 || b.unacked >= b.ackThreshold {
+			if b.err != nil {
+				// The remote has finished sending (or the stream is dead):
+				// it has no use for window that it will never fill.
+				b.unacked = 0
+			} else if b.Len() == 0 || b.unacked >= b.ackThreshold {
 				ack, b.unacked = b.unacked, 0
 			}
 			break

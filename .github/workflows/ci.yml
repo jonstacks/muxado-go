@@ -18,3 +18,8 @@ jobs:
         run: go test -v -cover ./...
       - name: Lint
         run: golangci-lint run . --tests=false
+      - name: Interop
+        # interop is its own module, so the Test step above does not reach
+        # it. run.sh tests old and new versions against each other with the
+        # race detector.
+        run: ./interop/run.sh

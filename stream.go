@@ -38,6 +38,9 @@ type stream struct {
 	buf            buffer         // buffer for data coming in from the remote side
 	window         windowManager  // manages the outbound window
 	writer         sync.Mutex     // only one writer at a time
+	deadlineMu     sync.Mutex     // protects writeDeadline; never held while blocking
+	writeDeadline  time.Time      // deadline for writes
+	closing        atomic.Bool    // Close() has been called: abandon a Write waiting for window
 	windowSize     uint32         // max window size
 	frData         frame.Data     // data frame used in writes
 	halfCloseMutex sync.Mutex     // synchornizes access to half-close tracking state
@@ -107,6 +110,10 @@ func (s *stream) Read(buf []byte) (int, error) {
 //     from the remote side, it will send a STREAM_RST with a CANCELED error code
 func (s *stream) Close() error {
 	_ = s.bufImpl.Close()
+	// a Write waiting for window must not keep Close waiting: tell it to
+	// give up, so that CloseWrite can have the writer lock
+	s.closing.Store(true)
+	s.windowImpl.poke()
 	_ = s.CloseWrite()
 	s.closeWith(closeError)
 	return nil
@@ -127,9 +134,21 @@ func (s *stream) SetReadDeadline(dl time.Time) error {
 	return nil
 }
 
+// SetWriteDeadline sets the deadline for future writes and for a Write that
+// is waiting for window. It does not wait for a Write in progress.
 func (s *stream) SetWriteDeadline(dl time.Time) error {
-	s.window.SetDeadline(dl)
+	s.deadlineMu.Lock()
+	s.writeDeadline = dl
+	s.deadlineMu.Unlock()
+	// wake a Write waiting for window, so that it sees the new deadline
+	s.windowImpl.poke()
 	return nil
+}
+
+func (s *stream) getWriteDeadline() time.Time {
+	s.deadlineMu.Lock()
+	defer s.deadlineMu.Unlock()
+	return s.writeDeadline
 }
 
 func (s *stream) CloseWrite() error {
@@ -264,9 +283,9 @@ func (s *stream) write(buf []byte, fin bool) (n int, err error) {
 		writeReqSize := min(0x00FFFFFF, bytesRemaining)
 
 		// and then reduce that to however much is available in the window
-		// this blocks until window is available and may not return all that we asked for
+		// this waits until window is available and may not return all that we asked for
 		var writeSize int
-		if writeSize, err = s.window.Decrement(writeReqSize); err != nil {
+		if writeSize, err = s.takeWindow(writeReqSize); err != nil {
 			s.writer.Unlock()
 			return
 		}
@@ -285,7 +304,7 @@ func (s *stream) write(buf []byte, fin bool) (n int, err error) {
 		}
 
 		// write the frame
-		if err = s.session.writeFrame(&s.frData, s.window.Deadline()); err != nil {
+		if err = s.session.writeFrame(&s.frData, s.getWriteDeadline()); err != nil {
 			s.writer.Unlock()
 			return
 		}
@@ -306,6 +325,45 @@ func (s *stream) write(buf []byte, fin bool) (n int, err error) {
 
 	s.writer.Unlock()
 	return
+}
+
+// takeWindow takes up to want bytes of send window. If there is none, it
+// waits for the remote to grant more until the write deadline passes or the
+// stream is closed. Nothing is taken unless it returns a nil error.
+func (s *stream) takeWindow(want int) (int, error) {
+	for {
+		if want > 0 && s.closing.Load() {
+			return 0, closeError
+		}
+		got, ready, err := s.windowImpl.tryDecrement(want)
+		if err != nil || got > 0 || want == 0 {
+			return got, err
+		}
+
+		// Out of window. Close and SetWriteDeadline signal ready, which
+		// exists now, so whatever they change from here on wakes us.
+		// Check what they may have changed before it existed.
+		if s.closing.Load() {
+			return 0, closeError
+		}
+		dl := s.getWriteDeadline()
+		if dl.IsZero() {
+			<-ready
+			continue
+		}
+		d := time.Until(dl)
+		if d <= 0 {
+			return 0, writeTimeout
+		}
+		t := getTimer(d)
+		select {
+		case <-ready:
+			putTimer(t)
+		case <-t.C:
+			putTimer(t)
+			return 0, writeTimeout
+		}
+	}
 }
 
 // sendWindowUpdate sends a window increment frame

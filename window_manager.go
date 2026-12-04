@@ -1,110 +1,99 @@
 package muxado
 
 import (
-	"os"
 	"sync"
-	"time"
 )
 
 type windowManager interface {
 	Increment(int)
 	Decrement(int) (int, error)
 	SetError(error)
-	SetDeadline(time.Time)
-	Deadline() time.Time
 }
 
+// condWindow is a stream's send window: how many more bytes the remote has
+// said it will accept.
+//
+// It never blocks while holding its lock. A writer takes window with
+// tryDecrement and, when there is none, waits on the channel that it returns
+// outside of the lock, together with whatever else it is waiting for (a
+// deadline, the stream being closed).
 type condWindow struct {
-	val      int
-	maxSize  int
-	err      error
-	deadline time.Time
-	timer    *time.Timer
-	sync.Cond
-	sync.Mutex
+	mu    sync.Mutex
+	val   int
+	err   error
+	ready chan struct{} // signalled when val or err changes; made on first wait
 }
 
 func (w *condWindow) Init(initialSize int) {
 	w.val = initialSize
-	w.maxSize = initialSize
-	w.L = &w.Mutex
+}
+
+func (w *condWindow) signalLocked() {
+	if w.ready != nil {
+		select {
+		case w.ready <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (w *condWindow) Increment(inc int) {
-	w.L.Lock()
+	w.mu.Lock()
 	w.val += inc
-	w.Broadcast()
-	w.L.Unlock()
+	w.signalLocked()
+	w.mu.Unlock()
 }
 
 func (w *condWindow) SetError(err error) {
-	w.L.Lock()
+	w.mu.Lock()
 	w.err = err
-	if w.timer != nil {
-		w.timer.Stop()
-	}
-	w.Broadcast()
-	w.L.Unlock()
+	w.signalLocked()
+	w.mu.Unlock()
 }
 
-func (w *condWindow) SetDeadline(t time.Time) {
-	w.L.Lock()
-	w.deadline = t
-	if timeout := time.Until(t); timeout > 0 {
-		if w.timer == nil {
-			w.timer = time.AfterFunc(timeout, w.notifyDeadline)
-		} else {
-			w.timer.Reset(timeout)
-		}
-	} else if w.timer != nil {
-		w.timer.Stop()
-	}
-	w.Broadcast()
-	w.L.Unlock()
+// poke wakes a writer waiting for window without changing anything, so that
+// it re-checks whatever else it is waiting on. A writer that has not yet
+// asked for a ready channel is not woken; it must check those other
+// conditions after tryDecrement has returned a channel, not before.
+func (w *condWindow) poke() {
+	w.mu.Lock()
+	w.signalLocked()
+	w.mu.Unlock()
 }
 
-func (w *condWindow) Deadline() time.Time {
-	w.L.Lock()
-	defer w.L.Unlock()
-	return w.deadline
-}
-
-func (w *condWindow) notifyDeadline() {
-	w.L.Lock()
-	w.Broadcast()
-	w.L.Unlock()
-}
-
-func (w *condWindow) Decrement(dec int) (ret int, err error) {
+// tryDecrement takes up to dec from the window without blocking. If the
+// window is empty it returns got == 0 and a channel that is signalled when
+// that may have changed. Only one writer at a time may wait on it.
+func (w *condWindow) tryDecrement(dec int) (got int, ready <-chan struct{}, err error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	if dec == 0 {
-		return
+		// an empty frame (a bare FIN) needs no window, and is not refused by
+		// a closed one
+		return 0, nil, nil
 	}
+	if w.err != nil {
+		return 0, nil, w.err
+	}
+	if w.val > 0 {
+		got = min(dec, w.val)
+		w.val -= got
+		return got, nil, nil
+	}
+	if w.ready == nil {
+		w.ready = make(chan struct{}, 1)
+	}
+	return 0, w.ready, nil
+}
 
-	w.L.Lock()
+// Decrement takes up to dec from the window, waiting for as long as it takes
+// for some to be available.
+func (w *condWindow) Decrement(dec int) (int, error) {
 	for {
-		if w.err != nil {
-			err = w.err
-			break
+		got, ready, err := w.tryDecrement(dec)
+		if err != nil || got > 0 || dec == 0 {
+			return got, err
 		}
-		if !w.deadline.IsZero() && !time.Now().Before(w.deadline) {
-			err = os.ErrDeadlineExceeded
-			break
-		}
-
-		if w.val > 0 {
-			if dec > w.val {
-				ret = w.val
-				w.val = 0
-				break
-			} else {
-				ret = dec
-				w.val -= dec
-				break
-			}
-		} else {
-			w.Wait()
-		}
+		<-ready
 	}
-	w.L.Unlock()
-	return
 }

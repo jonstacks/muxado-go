@@ -348,9 +348,103 @@ func TestWriteDeadlineWhileWindowFull(t *testing.T) {
 				t.Fatalf("Failed to set the write deadline: %v", err)
 			}
 
-			if _, err := str.Write([]byte{0}); !errors.Is(err, os.ErrDeadlineExceeded) {
+			_, err = str.Write([]byte{0})
+			if !errors.Is(err, os.ErrDeadlineExceeded) {
 				t.Fatalf("Write returned %v, expected %v", err, os.ErrDeadlineExceeded)
 			}
+			if code, _ := GetError(err); code != WriteTimeout {
+				t.Fatalf("Write returned %v, expected a WriteTimeout error code", err)
+			}
+			var netErr net.Error
+			if !errors.As(err, &netErr) || !netErr.Timeout() {
+				t.Fatalf("Write returned %v, expected a net.Error that is a timeout", err)
+			}
 		})
+	}
+}
+
+// A Write that is waiting for the remote to grant window must not keep Close
+// waiting behind it, and must fail once the stream is closed.
+func TestCloseUnblocksBlockedWrite(t *testing.T) {
+	t.Parallel()
+
+	c, s := net.Pipe()
+	client, server := Client(c, nil), Server(s, nil)
+	defer client.Close()
+	defer server.Close()
+	go func() {
+		for {
+			if _, err := server.AcceptStream(); err != nil { // accept, never read
+				return
+			}
+		}
+	}()
+
+	str, err := client.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	wrote := make(chan error, 1)
+	go func() {
+		_, err := str.Write(make([]byte, 1<<20)) // four windows: blocks
+		wrote <- err
+	}()
+	time.Sleep(100 * time.Millisecond)
+
+	closed := make(chan struct{})
+	go func() { _ = str.Close(); close(closed) }()
+	select {
+	case <-closed:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Close blocked behind a Write that is waiting for window")
+	}
+	select {
+	case err := <-wrote:
+		if err == nil {
+			t.Fatal("blocked Write returned nil after Close")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Write still blocked after Close")
+	}
+}
+
+// SetWriteDeadline does not wait for a Write in progress, and the new
+// deadline applies to a Write that is already waiting for window.
+func TestSetWriteDeadlineDuringBlockedWrite(t *testing.T) {
+	t.Parallel()
+
+	local, remote := newFakeConnPair()
+	go func() { _, _ = io.Copy(io.Discard, remote) }()
+	s := Client(local, &Config{MaxWindowSize: 10})
+	defer s.Close()
+
+	str, err := s.OpenStream()
+	if err != nil {
+		t.Fatalf("Failed to open stream: %v", err)
+	}
+	wrote := make(chan error, 1)
+	go func() {
+		_, err := str.Write(make([]byte, 11)) // one more byte than the window
+		wrote <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+
+	set := make(chan struct{})
+	go func() {
+		_ = str.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+		close(set)
+	}()
+	select {
+	case <-set:
+	case <-time.After(2 * time.Second):
+		t.Fatal("SetWriteDeadline blocked behind a Write that is waiting for window")
+	}
+	select {
+	case err := <-wrote:
+		if code, _ := GetError(err); code != WriteTimeout {
+			t.Fatalf("Write returned %v, want a write timeout", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Write still blocked after its deadline passed")
 	}
 }

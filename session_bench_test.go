@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"time"
 )
 
 // These benchmarks exercise a client and server Session over a loopback TCP
@@ -94,6 +95,87 @@ func BenchmarkSessionProxy(b *testing.B) {
 			}
 			_ = str.Close()
 		})
+	}
+}
+
+// BenchmarkSessionIdleStreamMemory measures how much heap each stream keeps
+// after it has received a payload and the application has read all of it.
+// Each op opens 100 streams, sends size bytes on each and reads them on the
+// server side; the reported retained-B/stream is the live heap growth, divided
+// by the number of open (now idle) streams, while they remain open.
+func BenchmarkSessionIdleStreamMemory(b *testing.B) {
+	for _, size := range []int{1 << 10, 64 << 10, 256 << 10} {
+		b.Run(byteSize(size), func(b *testing.B) {
+			client, server := newBenchSessions(b, tcpTransport)
+			accepted := make(chan Stream)
+			go func() {
+				for {
+					str, err := server.AcceptStream()
+					if err != nil {
+						return
+					}
+					accepted <- str
+				}
+			}()
+
+			const streams = 100
+			payload := make([]byte, size)
+			buf := make([]byte, size)
+			clientStrs := make([]Stream, streams)
+			serverStrs := make([]Stream, streams)
+			var retained uint64
+
+			b.ReportAllocs()
+			for b.Loop() {
+				before := heapInUse()
+				for i := range streams {
+					str, err := client.OpenStream()
+					if err != nil {
+						b.Fatal(err)
+					}
+					if _, err := str.Write(payload); err != nil {
+						b.Fatal(err)
+					}
+					clientStrs[i] = str
+					serverStrs[i] = <-accepted
+					if _, err := io.ReadFull(serverStrs[i], buf); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if after := heapInUse(); after > before {
+					retained += after - before
+				}
+				for i := range streams {
+					_ = clientStrs[i].Close()
+					_ = serverStrs[i].Close()
+				}
+				clear(clientStrs)
+				clear(serverStrs)
+				// let both sides finish closing so the next "before"
+				// sample doesn't include this iteration's streams
+				waitNoStreams(b, client)
+				waitNoStreams(b, server)
+			}
+			b.ReportMetric(float64(retained)/float64(b.N*streams), "retained-B/stream")
+		})
+	}
+}
+
+// waitNoStreams waits until sess no longer tracks any streams.
+func waitNoStreams(b *testing.B, sess Session) {
+	b.Helper()
+	m := sess.(*session).streams
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		m.RLock()
+		n := len(m.table)
+		m.RUnlock()
+		if n == 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			b.Fatalf("%d streams still open", n)
+		}
+		time.Sleep(100 * time.Microsecond)
 	}
 }
 

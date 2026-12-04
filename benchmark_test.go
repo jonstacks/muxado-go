@@ -2,6 +2,8 @@ package muxado
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/tls"
@@ -111,6 +113,8 @@ func BenchmarkPayload1MBStreams256(b *testing.B) {
 }
 
 func testCase(b *testing.B, payloadSize int64, concurrency int) {
+	b.ReportAllocs()
+	b.SetBytes(payloadSize * int64(concurrency))
 	done := make(chan int)
 	c, s := tlsTransport()
 	sessFactory := newMuxadoAdaptor
@@ -224,29 +228,38 @@ func tcpTransport() (net.Conn, net.Conn) {
 }
 
 func tlsTransport() (net.Conn, net.Conn) {
+	clientConf, serverConf := tlsConfigs()
 	c, s := tcpTransport()
+	return tls.Client(c, clientConf), tls.Server(s, serverConf)
+}
 
-	_, ca, err := genCert("Snakeoil CA", nil)
+// tlsConfigs generates a CA and a server certificate signed by it once per
+// test binary, so that benchmarks don't spend their setup time on key
+// generation.
+var tlsConfigs = sync.OnceValues(func() (*tls.Config, *tls.Config) {
+	caKey, ca, err := genCert("Snakeoil CA", nil, nil)
 	if err != nil {
 		panic(err)
 	}
 	roots := x509.NewCertPool()
 	roots.AddCert(ca)
 
-	clientTLSConf := &tls.Config{RootCAs: roots}
+	serverKey, serverCert, err := genCert("snakeoil.dev", ca, caKey)
 	if err != nil {
 		panic(err)
 	}
+	clientConf := &tls.Config{RootCAs: roots, ServerName: "snakeoil.dev"}
+	serverConf := &tls.Config{Certificates: []tls.Certificate{{
+		Certificate: [][]byte{serverCert.Raw},
+		PrivateKey:  serverKey,
+	}}}
+	return clientConf, serverConf
+})
 
-	serverCert, _, err := genCert("snakeoil.dev", ca)
-	if err != nil {
-		panic(err)
-	}
-	return tls.Client(c, clientTLSConf), tls.Server(s, &tls.Config{Certificates: []tls.Certificate{*serverCert}})
-}
-
-func genCert(cn string, parent *x509.Certificate) (*tls.Certificate, *x509.Certificate, error) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+// genCert creates a certificate for cn signed by parent/parentKey, or a
+// self-signed CA certificate when parent is nil.
+func genCert(cn string, parent *x509.Certificate, parentKey *ecdsa.PrivateKey) (*ecdsa.PrivateKey, *x509.Certificate, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -262,26 +275,24 @@ func genCert(cn string, parent *x509.Certificate) (*tls.Certificate, *x509.Certi
 		},
 		NotBefore:             time.Now(),
 		NotAfter:              time.Now().Add(time.Hour),
-		KeyUsage:              x509.KeyUsageKeyEncipherment,
+		KeyUsage:              x509.KeyUsageDigitalSignature,
 		BasicConstraintsValid: true,
 		DNSNames:              []string{cn},
 	}
 	if parent == nil {
-		parent = &template
+		template.IsCA = true
+		template.KeyUsage |= x509.KeyUsageCertSign
+		parent, parentKey = &template, key
 	}
-	certBytes, err := x509.CreateCertificate(rand.Reader, &template, parent, &key.PublicKey, key)
+	certBytes, err := x509.CreateCertificate(rand.Reader, &template, parent, &key.PublicKey, parentKey)
 	if err != nil {
 		return nil, nil, err
 	}
-	x509Certs, err := x509.ParseCertificates(certBytes)
+	cert, err := x509.ParseCertificate(certBytes)
 	if err != nil {
 		return nil, nil, err
 	}
-
-	return &tls.Certificate{
-		Certificate: [][]byte{certBytes},
-		PrivateKey:  key,
-	}, x509Certs[0], nil
+	return key, cert, nil
 }
 
 func listener() (net.Listener, int) {

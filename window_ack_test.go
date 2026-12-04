@@ -20,7 +20,7 @@ func TestInboundBufferDefersAcks(t *testing.T) {
 
 	fill := func(n int) {
 		t.Helper()
-		if _, err := b.ReadFrom(bytes.NewReader(make([]byte, n))); err != nil {
+		if err := b.ReadFrame(bytes.NewReader(make([]byte, n)), n); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -56,7 +56,7 @@ func TestInboundBufferNoAckAfterFin(t *testing.T) {
 	t.Parallel()
 	var b inboundBuffer
 	b.Init(1000)
-	if _, err := b.ReadFrom(bytes.NewReader(make([]byte, 600))); err != nil {
+	if err := b.ReadFrame(bytes.NewReader(make([]byte, 600)), 600); err != nil {
 		t.Fatal(err)
 	}
 	if n, ack, err := b.Read(make([]byte, 100)); n != 100 || ack != 0 || err != nil {
@@ -85,7 +85,8 @@ func TestInboundBufferAckInvariants(t *testing.T) {
 		var consumed, acked int
 		for i := 0; i < 5000; i++ {
 			if space := window - b.Len(); space > 0 && (b.Len() == 0 || rng.Intn(2) == 0) {
-				if _, err := b.ReadFrom(bytes.NewReader(make([]byte, 1+rng.Intn(space)))); err != nil {
+				n := 1 + rng.Intn(space)
+				if err := b.ReadFrame(bytes.NewReader(make([]byte, n)), n); err != nil {
 					t.Fatal(err)
 				}
 			}

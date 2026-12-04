@@ -1,7 +1,6 @@
 package muxado
 
 import (
-	"bytes"
 	"errors"
 	"io"
 	"os"
@@ -23,15 +22,34 @@ type buffer interface {
 	// Read reads buffered data. ack is the number of consumed bytes that
 	// the remote should now be credited with via a WNDINC, if any.
 	Read([]byte) (n int, ack int, err error)
-	ReadFrom(io.Reader) (int64, error)
+	// ReadFrame buffers the n byte payload of a DATA frame from rd, a
+	// reader that is limited to that payload.
+	ReadFrame(rd io.Reader, n int) error
 	SetError(error)
 	SetDeadline(time.Time)
 }
 
+// inboundBuffer holds the data that has been received on a stream and not
+// yet read by the application.
+//
+// The data lives in a queue of pooled chunks rather than one growing slice,
+// so a stream holds memory in proportion to what is unread right now, and
+// none at all once it has been read: not in proportion to the most it has
+// ever had buffered. Every access to the chunks is made with mu held, and
+// data only ever leaves by being copied out, so a chunk can go back to the
+// pool the moment its last byte is read.
 type inboundBuffer struct {
 	cond sync.Cond
 	mu   sync.Mutex
-	bytes.Buffer
+
+	// chunks[head:] hold the unread data, oldest first. Each is appended to
+	// until full, and never resliced from the front: the read position
+	// within chunks[head] is off.
+	chunks [][]byte
+	head   int
+	off    int
+	size   int // total unread bytes
+
 	err      error
 	maxSize  int
 	deadline time.Time
@@ -47,28 +65,117 @@ func (b *inboundBuffer) Init(maxSize int) {
 	b.ackThreshold = max(maxSize/ackDivisor, 1)
 }
 
-func (b *inboundBuffer) ReadFrom(rd io.Reader) (n int64, err error) {
-	var n64 int64
+// Len returns the number of unread bytes. The mutex must be held.
+func (b *inboundBuffer) Len() int {
+	return b.size
+}
+
+func (b *inboundBuffer) ReadFrame(rd io.Reader, n int) (err error) {
 	b.mu.Lock()
+	defer b.mu.Unlock()
+
 	if b.err != nil {
 		// the frame still has to be consumed to get to the next one
 		if _, err = io.Copy(io.Discard, rd); err == nil {
 			err = errBufferClosed
 		}
-		goto DONE
+		return err
 	}
 
-	n64, err = b.Buffer.ReadFrom(rd)
-	n += n64
-	if b.Len() > b.maxSize {
+	for n > 0 && err == nil {
+		// append to the newest chunk if it has room, else start another
+		if len(b.chunks) == b.head || len(b.last()) == cap(b.last()) {
+			b.push(getChunk(n))
+		}
+		c := b.last()
+		var m int
+		m, err = io.ReadFull(rd, c[len(c):min(cap(c), len(c)+n)])
+		b.chunks[len(b.chunks)-1] = c[:len(c)+m]
+		b.size += m
+		n -= m
+	}
+	if len(b.last()) == 0 {
+		// nothing was read into a chunk that was just started
+		b.popLast()
+	}
+	if err == io.EOF || err == io.ErrUnexpectedEOF {
+		// The transport ended in the middle of the frame. That is for the
+		// session to discover when it tries to read the next one; here it
+		// only means that there is no more of this frame to buffer.
+		err = nil
+	}
+
+	if b.size > b.maxSize {
 		err = errBufferFull
 		b.err = errBufferFull
 	}
 
 	b.cond.Broadcast()
-DONE:
-	b.mu.Unlock()
-	return n, err
+	return err
+}
+
+// last returns the newest chunk, which is the one being appended to.
+func (b *inboundBuffer) last() []byte {
+	if len(b.chunks) == b.head {
+		return nil
+	}
+	return b.chunks[len(b.chunks)-1]
+}
+
+// push adds an empty chunk to the tail of the queue.
+func (b *inboundBuffer) push(c []byte) {
+	if b.head > 0 && len(b.chunks) == cap(b.chunks) {
+		// reuse the space left by chunks that have been read, not grow
+		n := copy(b.chunks, b.chunks[b.head:])
+		clear(b.chunks[n:])
+		b.chunks = b.chunks[:n]
+		b.head = 0
+	}
+	b.chunks = append(b.chunks, c)
+}
+
+// popLast releases the newest chunk, which must not hold unread data.
+func (b *inboundBuffer) popLast() {
+	if len(b.chunks) == b.head {
+		return
+	}
+	i := len(b.chunks) - 1
+	putChunk(b.chunks[i])
+	b.chunks[i] = nil
+	b.chunks = b.chunks[:i]
+	b.resetIfEmpty()
+}
+
+// popFirst releases the oldest chunk, which must have been read completely.
+func (b *inboundBuffer) popFirst() {
+	putChunk(b.chunks[b.head])
+	b.chunks[b.head] = nil
+	b.head++
+	b.off = 0
+	b.resetIfEmpty()
+}
+
+func (b *inboundBuffer) resetIfEmpty() {
+	if b.head == len(b.chunks) {
+		b.chunks = b.chunks[:0]
+		b.head = 0
+		b.off = 0
+	}
+}
+
+// read copies unread data into p and releases the chunks that it empties.
+func (b *inboundBuffer) read(p []byte) (n int) {
+	for n < len(p) && b.size > 0 {
+		c := b.chunks[b.head]
+		m := copy(p[n:], c[b.off:])
+		n += m
+		b.off += m
+		b.size -= m
+		if b.off == len(c) {
+			b.popFirst()
+		}
+	}
+	return n
 }
 
 // Notify readers that the deadline has arrived.
@@ -132,7 +239,7 @@ func (b *inboundBuffer) Read(p []byte) (n int, ack int, err error) {
 		}
 
 		if b.Len() != 0 {
-			n, err = b.Buffer.Read(p)
+			n = b.read(p)
 			b.unacked += n
 			if b.err != nil {
 				// The remote has finished sending (or the stream is dead):

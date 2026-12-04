@@ -179,7 +179,7 @@ func (s *stream) handleStreamData(f *frame.Data) error {
 	// skip writing for zero-length frames (typically for sending FIN)
 	if f.Length() > 0 {
 		// write the data into the buffer
-		if _, err := s.buf.ReadFrom(f.Reader()); err != nil {
+		if err := s.buf.ReadFrame(f.Reader(), int(f.Length())); err != nil {
 			switch err {
 			case errBufferFull:
 				s.resetWith(FlowControlError, flowControlViolated)

@@ -2,8 +2,9 @@ package muxado
 
 import "sync"
 
-// Chunk sizes. Bytes waiting to be written to the transport are held in
-// pooled chunks of these sizes.
+// Chunk sizes. Bytes waiting to be written to the transport, and bytes
+// received on a stream and not yet read, are held in pooled chunks of these
+// sizes.
 const (
 	chunkSize0 = 1 << 10
 	chunkSize1 = 4 << 10
@@ -11,7 +12,8 @@ const (
 	chunkSize3 = 64 << 10
 )
 
-// Chunks are shared by every session in the process.
+// Chunks are shared by every session in the process. A stream borrows them
+// while it has unread data and gives them back as that data is read.
 var (
 	chunkPool0 = sync.Pool{New: func() any { return new([chunkSize0]byte) }}
 	chunkPool1 = sync.Pool{New: func() any { return new([chunkSize1]byte) }}

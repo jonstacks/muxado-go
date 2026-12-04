@@ -2,9 +2,11 @@ package muxado
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.ngrok.com/muxado/v2/frame"
@@ -15,6 +17,11 @@ const (
 	// before a frame that has to wait for room does so. A frame that does
 	// not wait may take the queue past it.
 	sendBufferSize = 64 << 10
+
+	// maxDataFrame is the most payload put in one DATA frame. Receivers
+	// accept frames of any size; this bounds how much one stream adds to
+	// the queue at a time, and how long the queue is locked to copy it.
+	maxDataFrame = 32 << 10
 
 	// frameHeaderSize is the size of every frame's header.
 	frameHeaderSize = 8
@@ -53,6 +60,11 @@ type sendQueue struct {
 
 	committed uint64 // bytes ever queued
 	flushed   uint64 // bytes ever written to the transport
+
+	// frData is the DATA frame that a Write is queueing. It is only used
+	// with mu held, and never refers to the caller's buffer once it is
+	// unlocked.
+	frData frame.Data
 
 	room  chan struct{} // closed when the writer takes what is queued; nil if nobody waits
 	flush chan struct{} // closed when the writer has written what it took; nil if nobody waits
@@ -164,12 +176,15 @@ func (w *waiter) release() {
 	}
 }
 
-// commitLocked serializes f into the send queue, which the caller has
-// locked, and unlocks it. It returns the sequence number of the frame's last
-// byte, to wait for with waitFlushed.
-func (s *session) commitLocked(f frame.Frame) (uint64, error) {
+// queueLocked serializes f into the send queue, which the caller has
+// locked. It returns the sequence number of the frame's last byte, to wait
+// for with waitFlushed. If it fails, the caller must pass the error to
+// queued once it has unlocked the queue.
+func (s *session) queueLocked(f frame.Frame) (uint64, error) {
 	q := &s.sq
+	q.expect = frameHeaderSize + int(f.Length())
 	err := s.framer.WriteFrame(f)
+	q.expect = 0
 	if err != nil {
 		// Some of the frame may have been queued and cannot be taken
 		// back, so nothing that follows it can be sent.
@@ -178,14 +193,18 @@ func (s *session) commitLocked(f frame.Frame) (uint64, error) {
 			q.err = err
 		}
 	}
-	seq := q.committed
-	q.mu.Unlock()
+	return q.committed, err
+}
+
+// queued finishes what queueLocked started, with the queue unlocked: it
+// wakes the writer, or ends the session if the frame could not be queued.
+func (s *session) queued(err error) error {
 	if err != nil {
 		_ = s.die(err)
-		return 0, err
+		return err
 	}
-	q.wakeWriter()
-	return seq, nil
+	s.sq.wakeWriter()
+	return nil
 }
 
 // commitControl queues a control frame. It never waits, so it is safe to
@@ -208,12 +227,113 @@ func (s *session) commitControl(f frame.Frame) (uint64, error) {
 		}
 		q.control += frameHeaderSize + int(f.Length())
 	}
-	return s.commitLocked(f)
+	seq, err := s.queueLocked(f)
+	q.mu.Unlock()
+	return seq, s.queued(err)
+}
+
+// sendData queues buf, and a FIN if fin, as DATA frames for st, and waits
+// until they have been written to the transport. It returns how many bytes
+// of buf were queued: those will be sent, even if it returns an error. The
+// rest of buf was never copied and will not be. The caller holds st.writer.
+//
+// A frame's window, its SYN flag (on a stream's first frame) and its bytes
+// are all taken in one critical section, so none can be spent without the
+// others.
+func (s *session) sendData(st *stream, buf []byte, fin bool) (n int, err error) {
+	q := &s.sq
+	if len(buf) == 0 && fin && st.finSent {
+		return 0, nil // the remote ignores a second FIN, so don't send one
+	}
+	if dl := st.getWriteDeadline(); len(buf) > 0 && !dl.IsZero() && !time.Now().Before(dl) {
+		// as for a net.Conn, nothing is written once the deadline has passed
+		return 0, writeTimeout
+	}
+
+	var w waiter
+	defer w.release()
+	var seq uint64
+	remaining := len(buf)
+	for remaining > 0 || fin {
+		q.mu.Lock()
+		if q.err != nil {
+			q.mu.Unlock()
+			return n, sessionClosed
+		}
+		// A bare FIN is 8 bytes and never waits, so closing a stream never
+		// waits on the transport.
+		if remaining > 0 {
+			if st.closing.Load() {
+				q.mu.Unlock()
+				return n, closeError
+			}
+			if q.queued >= sendBufferSize {
+				room := q.roomLocked()
+				q.mu.Unlock()
+				if err := st.wait(s, &w, room, false); err != nil {
+					return n, err
+				}
+				continue
+			}
+		}
+
+		want := min(remaining, maxDataFrame)
+		got, windowReady, err := st.windowImpl.tryDecrement(want)
+		if err != nil {
+			q.mu.Unlock()
+			return n, err
+		}
+		if want > 0 && got == 0 {
+			// out of window: wait for the remote to grant more
+			q.mu.Unlock()
+			if err := st.wait(s, &w, windowReady, false); err != nil {
+				return n, err
+			}
+			continue
+		}
+
+		finFlag := fin && got == remaining
+		synFlag := atomic.CompareAndSwapUint32(&st.synOnce, 0, 1)
+		if err = q.frData.Pack(st.id, buf[n:n+got], finFlag, synFlag); err == nil {
+			seq, err = s.queueLocked(&q.frData)
+		} else {
+			err = newErr(InternalError, fmt.Errorf("failed to pack DATA frame: %v", err))
+			if q.err == nil {
+				q.err = err
+			}
+		}
+		q.frData = frame.Data{} // drop the reference to the caller's buffer
+		q.mu.Unlock()
+		if err := s.queued(err); err != nil {
+			return n, err
+		}
+
+		n += got
+		remaining -= got
+		if finFlag {
+			st.finSent = true
+			st.window.SetError(streamClosed)
+			st.maybeRemove(halfClosedOutbound)
+			fin = false
+		}
+	}
+
+	if n == 0 {
+		// A bare FIN does not wait to be written: Close must not wait on the
+		// transport.
+		return 0, nil
+	}
+	// Write does not return until its bytes have been written to the
+	// transport. On a timeout here, all n bytes are queued and will be
+	// sent: n says so.
+	return n, s.waitFlushed(seq, func(ch <-chan struct{}) error {
+		return st.wait(s, &w, ch, true)
+	})
 }
 
 // waitFlushed waits until everything up to seq has been written to the
-// transport.
-func (s *session) waitFlushed(w *waiter, seq uint64, dl time.Time) error {
+// transport. It waits with wait, which may give up by returning an error.
+func (s *session) waitFlushed(seq uint64, wait func(<-chan struct{}) error) error {
 	q := &s.sq
 	for {
 		q.mu.Lock()
@@ -227,7 +347,7 @@ func (s *session) waitFlushed(w *waiter, seq uint64, dl time.Time) error {
 		}
 		ch := q.flushLocked()
 		q.mu.Unlock()
-		if err := w.wait(s, ch, nil, dl); err != nil {
+		if err := wait(ch); err != nil {
 			return err
 		}
 	}

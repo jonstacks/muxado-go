@@ -13,7 +13,6 @@ import (
 )
 
 var (
-	zeroTime         time.Time
 	resetRemoveDelay = 5 * time.Second
 	closeError       = newErr(StreamClosed, errors.New("stream closed"))
 )
@@ -40,9 +39,9 @@ type stream struct {
 	writer         sync.Mutex     // only one writer at a time
 	deadlineMu     sync.Mutex     // protects writeDeadline; never held while blocking
 	writeDeadline  time.Time      // deadline for writes
-	closing        atomic.Bool    // Close() has been called: abandon a Write waiting for window
+	closing        atomic.Bool    // Close() has been called: abandon a Write in progress
+	finSent        bool           // a FIN has been queued (protected by writer)
 	windowSize     uint32         // max window size
-	frData         frame.Data     // data frame used in writes
 	halfCloseMutex sync.Mutex     // synchornizes access to half-close tracking state
 	closedState    uint8          // used for determining when both in/out streams are closed
 }
@@ -52,6 +51,7 @@ type sessionPrivate interface {
 	Session
 	writeFrame(frame.Frame, time.Time) error
 	writeFrameAsync(frame.Frame) error
+	sendData(st *stream, buf []byte, fin bool) (int, error)
 	die(error) error
 	removeStream(frame.StreamId)
 }
@@ -110,8 +110,8 @@ func (s *stream) Read(buf []byte) (int, error) {
 //     from the remote side, it will send a STREAM_RST with a CANCELED error code
 func (s *stream) Close() error {
 	_ = s.bufImpl.Close()
-	// a Write waiting for window must not keep Close waiting: tell it to
-	// give up, so that CloseWrite can have the writer lock
+	// a Write in progress must not keep Close waiting: tell it to give up,
+	// so that CloseWrite can have the writer lock
 	s.closing.Store(true)
 	s.windowImpl.poke()
 	_ = s.CloseWrite()
@@ -134,13 +134,13 @@ func (s *stream) SetReadDeadline(dl time.Time) error {
 	return nil
 }
 
-// SetWriteDeadline sets the deadline for future writes and for a Write that
-// is waiting for window. It does not wait for a Write in progress.
+// SetWriteDeadline sets the deadline for future writes and for a Write in
+// progress. It does not wait for a Write in progress.
 func (s *stream) SetWriteDeadline(dl time.Time) error {
 	s.deadlineMu.Lock()
 	s.writeDeadline = dl
 	s.deadlineMu.Unlock()
-	// wake a Write waiting for window, so that it sees the new deadline
+	// wake a Write that is waiting, so that it sees the new deadline
 	s.windowImpl.poke()
 	return nil
 }
@@ -257,114 +257,42 @@ func (s *stream) resetWith(errorCode ErrorCode, resetErr error) {
 			return
 		}
 
-		// need write lock to make sure no data frames get sent after we send the reset
-		s.writer.Lock()
-		defer s.writer.Unlock()
-
-		// send it
-		_ = s.session.writeFrame(rst, zeroTime)
+		// No DATA can follow the RST: the window was closed above, and a
+		// DATA frame takes window in the same critical section that queues
+		// it. (A bare FIN can, and the remote ignores it.) So there is no
+		// need to wait for a Write in progress, and the
+		// reader goroutine, which is where resets come from, never waits
+		// on the write path.
+		_ = s.session.writeFrameAsync(rst)
 	})
 }
 
 func (s *stream) write(buf []byte, fin bool) (n int, err error) {
-	// a write call can pass a buffer larger that we can send in a single frame
-	// only allow one writer at a time to prevent interleaving frames from concurrent writes
+	// only one writer at a time, so that concurrent writes do not interleave
 	s.writer.Lock()
-
-	bufSize := len(buf)
-	bytesRemaining := bufSize
-	for bytesRemaining > 0 || fin {
-		// figure out the most we can write in a single frame
-		writeReqSize := min(0x00FFFFFF, bytesRemaining)
-
-		// and then reduce that to however much is available in the window
-		// this waits until window is available and may not return all that we asked for
-		var writeSize int
-		if writeSize, err = s.takeWindow(writeReqSize); err != nil {
-			s.writer.Unlock()
-			return
-		}
-
-		// calculate the slice of the buffer we'll write
-		start, end := n, n+writeSize
-
-		// only send fin for the last frame
-		finFlag := fin && end == bufSize
-
-		// The first frame that the stream sends opens it. Decide whether
-		// this is that frame only now, under the writer lock and once it
-		// has window: a Write that gives up while waiting for window, or
-		// that loses the race for the lock, must leave the SYN for the
-		// frame that is actually sent first.
-		synFlag := atomic.CompareAndSwapUint32(&s.synOnce, 0, 1)
-
-		// make the frame
-		if err = s.frData.Pack(s.id, buf[start:end], finFlag, synFlag); err != nil {
-			err = newErr(InternalError, fmt.Errorf("failed to pack DATA frame: %v", err))
-			s.writer.Unlock()
-			return
-		}
-
-		// write the frame
-		if err = s.session.writeFrame(&s.frData, s.getWriteDeadline()); err != nil {
-			s.writer.Unlock()
-			return
-		}
-
-		// update our counts
-		n += writeSize
-		bytesRemaining -= writeSize
-
-		if finFlag {
-			s.window.SetError(streamClosed)
-			s.maybeRemove(halfClosedOutbound)
-
-			// handles the empty buffer with fin case
-			fin = false
-		}
-	}
-
+	n, err = s.session.sendData(s, buf, fin)
 	s.writer.Unlock()
 	return
 }
 
-// takeWindow takes up to want bytes of send window. If there is none, it
-// waits for the remote to grant more until the write deadline passes or the
-// stream is closed. Nothing is taken unless it returns a nil error.
-func (s *stream) takeWindow(want int) (int, error) {
-	for {
-		if want > 0 && s.closing.Load() {
-			return 0, closeError
-		}
-		got, ready, err := s.windowImpl.tryDecrement(want)
-		if err != nil || got > 0 || want == 0 {
-			return got, err
-		}
-
-		// Out of window. Close and SetWriteDeadline signal ready, which
-		// exists now, so whatever they change from here on wakes us.
-		// Check what they may have changed before it existed.
-		if s.closing.Load() {
-			return 0, closeError
-		}
-		dl := s.getWriteDeadline()
-		if dl.IsZero() {
-			<-ready
-			continue
-		}
-		d := time.Until(dl)
-		if d <= 0 {
-			return 0, writeTimeout
-		}
-		t := getTimer(d)
-		select {
-		case <-ready:
-			putTimer(t)
-		case <-t.C:
-			putTimer(t)
-			return 0, writeTimeout
-		}
+// wait waits for ch on behalf of a Write. It gives up when the stream's
+// write deadline passes, when the stream is closed, or when the session
+// dies. Unless the Write has queued everything and is waiting for it to be
+// written, it also gives up when the stream is reset: what is queued is
+// sent whatever happens, and once it has been sent the Write has done what
+// it was asked to.
+func (s *stream) wait(sess *session, w *waiter, ch <-chan struct{}, queued bool) error {
+	// Close, SetWriteDeadline and a reset signal kick, which exists now, so
+	// whatever they change from here on wakes us. Check what they may have
+	// changed before it existed.
+	kick, err := s.windowImpl.kick()
+	if s.closing.Load() {
+		return closeError
 	}
+	if err != nil && !queued {
+		return err
+	}
+	return w.wait(sess, ch, kick, s.getWriteDeadline())
 }
 
 // sendWindowUpdate sends a window increment frame

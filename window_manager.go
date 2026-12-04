@@ -61,6 +61,18 @@ func (w *condWindow) poke() {
 	w.mu.Unlock()
 }
 
+// kick returns the channel that is signalled when the window or its error
+// changes, or on poke, and the error that the window has been closed with,
+// if any. Only one writer at a time may wait on the channel.
+func (w *condWindow) kick() (<-chan struct{}, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.ready == nil {
+		w.ready = make(chan struct{}, 1)
+	}
+	return w.ready, w.err
+}
+
 // tryDecrement takes up to dec from the window without blocking. If the
 // window is empty it returns got == 0 and a channel that is signalled when
 // that may have changed. Only one writer at a time may wait on it.

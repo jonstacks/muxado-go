@@ -267,32 +267,18 @@ func putTimer(t *time.Timer) {
 	timerPool.Put(t)
 }
 
-// writeFrame queues a frame, once there is room for it, and waits until it
-// has been written to the transport, or dl passes.
+// writeFrame queues a control frame and waits until it has been written to
+// the transport, or dl passes.
 func (s *session) writeFrame(f frame.Frame, dl time.Time) error {
-	var w waiter
-	defer w.release()
-	q := &s.sq
-	for {
-		q.mu.Lock()
-		if q.err != nil {
-			q.mu.Unlock()
-			return sessionClosed
-		}
-		if q.queued < sendBufferSize {
-			break
-		}
-		room := q.roomLocked()
-		q.mu.Unlock()
-		if err := w.wait(s, room, nil, dl); err != nil {
-			return err
-		}
-	}
-	seq, err := s.commitLocked(f)
+	seq, err := s.commitControl(f)
 	if err != nil {
 		return err
 	}
-	return s.waitFlushed(&w, seq, dl)
+	var w waiter
+	defer w.release()
+	return s.waitFlushed(seq, func(ch <-chan struct{}) error {
+		return w.wait(s, ch, nil, dl)
+	})
 }
 
 // writeFrameAsync queues a control frame and returns. It never waits, so it

@@ -14,8 +14,15 @@ var (
 	errBufferClosed = errors.New("buffer closed previously")
 )
 
+// ackDivisor sets how much of the window the application may consume before
+// the remote is told about it while unread data remains: 1/ackDivisor of the
+// window. See inboundBuffer.Read.
+const ackDivisor = 4
+
 type buffer interface {
-	Read([]byte) (int, error)
+	// Read reads buffered data. ack is the number of consumed bytes that
+	// the remote should now be credited with via a WNDINC, if any.
+	Read([]byte) (n int, ack int, err error)
 	ReadFrom(io.Reader) (int64, error)
 	SetError(error)
 	SetDeadline(time.Time)
@@ -29,11 +36,15 @@ type inboundBuffer struct {
 	maxSize  int
 	deadline time.Time
 	timer    *time.Timer
+
+	unacked      int // bytes consumed that the remote has not been credited with yet
+	ackThreshold int // unacked is always reported once it reaches this
 }
 
 func (b *inboundBuffer) Init(maxSize int) {
 	b.cond.L = &b.mu
 	b.maxSize = maxSize
+	b.ackThreshold = max(maxSize/ackDivisor, 1)
 }
 
 func (b *inboundBuffer) ReadFrom(rd io.Reader) (n int64, err error) {
@@ -87,7 +98,24 @@ func (b *inboundBuffer) stopTimerLocked() {
 	}
 }
 
-func (b *inboundBuffer) Read(p []byte) (n int, err error) {
+// Read reads buffered data into p, blocking until there is some.
+//
+// It also decides when the remote gets window credit for what has been
+// consumed. Crediting every Read individually costs a WNDINC frame per Read,
+// which for a consumer making small reads is far more traffic than the data
+// itself. Instead, credit is accumulated and returned (as ack) only when
+// either:
+//
+//   - the buffer has been drained. The remote may be blocked with an
+//     exhausted window, and with nothing left to read there will be no later
+//     Read to release it, so everything is credited now. This is what makes
+//     deferring safe regardless of how large the remote believes the window
+//     to be (it is configured independently on each side): the remote can
+//     never be left waiting on credit while we hold any back.
+//
+//   - a sizeable fraction of the window has been consumed, so that a remote
+//     sending into a backlogged buffer keeps getting credit steadily.
+func (b *inboundBuffer) Read(p []byte) (n int, ack int, err error) {
 	b.mu.Lock()
 	for {
 		// If the deadline is set, we need to take it into account
@@ -103,6 +131,10 @@ func (b *inboundBuffer) Read(p []byte) (n int, err error) {
 
 		if b.Len() != 0 {
 			n, err = b.Buffer.Read(p)
+			b.unacked += n
+			if b.Len() == 0 || b.unacked >= b.ackThreshold {
+				ack, b.unacked = b.unacked, 0
+			}
 			break
 		}
 		if b.err != nil {

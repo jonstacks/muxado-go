@@ -24,9 +24,8 @@ const (
 )
 
 type stream struct {
-	synOnce    uint32    // == 0 only if we should send a syn on the next data frame
-	recvWindow uint32    // remaining space in the recv buffer
-	resetOnce  sync.Once // == 1 only if we sent a reset to close this connection
+	synOnce   uint32    // == 0 only if we should send a syn on the next data frame
+	resetOnce sync.Once // == 1 only if we sent a reset to close this connection
 
 	// just for embedding purposes to avoid heap alloc, use 'window' and 'buf'
 	windowImpl condWindow
@@ -70,7 +69,6 @@ func newStream(sess sessionPrivate, id frame.StreamId, windowSize uint32, fin bo
 		id:         id,
 		session:    sess,
 		windowSize: windowSize,
-		recvWindow: windowSize,
 	}
 	if !init {
 		str.synOnce = 1
@@ -88,18 +86,10 @@ func (s *stream) Write(buf []byte) (n int, err error) {
 
 func (s *stream) Read(buf []byte) (int, error) {
 	// read from the buffer
-	n, err := s.buf.Read(buf)
-	if n > 0 {
-		/*
-			maxWinSize := s.windowSize
-			recvWindow := atomic.AddUint32(&s.recvWindow, ^uint32(n-1))
-			if recvWindow < maxWinSize/2 {
-				if atomic.CompareAndSwapUint32(&s.recvWindow, recvWindow, maxWinSize) {
-					s.sendWindowUpdate(maxWinSize - recvWindow)
-				}
-			}
-		*/
-		s.sendWindowUpdate(uint32(n))
+	n, ack, err := s.buf.Read(buf)
+	if ack > 0 {
+		// tell the remote that it may send more
+		s.sendWindowUpdate(uint32(ack))
 	}
 	return n, err
 }

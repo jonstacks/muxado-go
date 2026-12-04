@@ -26,9 +26,6 @@ type Config struct {
 
 	// Function to create new streams
 	newStream streamFactory
-
-	// Size of writeFrames channel
-	writeFrameQueueDepth int
 }
 
 func (c *Config) initDefaults() {
@@ -44,9 +41,6 @@ func (c *Config) initDefaults() {
 		}
 		if c.newStream == nil {
 			c.newStream = newStream
-		}
-		if c.writeFrameQueueDepth == 0 {
-			c.writeFrameQueueDepth = 64
 		}
 	})
 }

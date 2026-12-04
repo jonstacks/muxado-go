@@ -42,13 +42,13 @@ type session struct {
 	local   halfState   // client state
 	remote  halfState   // server state
 
-	config      *Config            // session configuration
-	transport   io.ReadWriteCloser // multiplexing over this transport stream
-	framer      frame.Framer       // framer
-	streams     *streamMap         // all active streams
-	accept      *acceptQueue       // new streams opened by the remote
-	isLocal     parityFn           // determines if a stream id is local or remote
-	writeFrames chan writeReq      // write requests for the framer
+	config    *Config            // session configuration
+	transport io.ReadWriteCloser // multiplexing over this transport stream
+	framer    frame.Framer       // framer
+	sq        sendQueue          // frames accepted for sending and not yet written
+	streams   *streamMap         // all active streams
+	accept    *acceptQueue       // new streams opened by the remote
+	isLocal   parityFn           // determines if a stream id is local or remote
 
 	dead   chan struct{} // closed when dead
 	dieErr error         // the first error that caused session termination
@@ -78,14 +78,16 @@ func newSession(transport io.ReadWriteCloser, config *Config, isClient bool) Ses
 	}
 	config.initDefaults()
 	sess := &session{
-		transport:   transport,
-		framer:      config.NewFramer(transport, transport),
-		streams:     newStreamMap(),
-		accept:      newAcceptQueue(int(config.AcceptBacklog)),
-		writeFrames: make(chan writeReq, config.writeFrameQueueDepth),
-		dead:        make(chan struct{}),
-		config:      config,
+		transport: transport,
+		streams:   newStreamMap(),
+		accept:    newAcceptQueue(int(config.AcceptBacklog)),
+		dead:      make(chan struct{}),
+		config:    config,
 	}
+	// frames are serialized into the send queue, and the writer goroutine
+	// writes them from there to the transport
+	sess.sq.init()
+	sess.framer = config.NewFramer(transport, &sess.sq)
 	sess.remoteDebug.Store(remoteDebug{})
 	if isClient {
 		sess.isLocal = sess.isClient
@@ -234,31 +236,8 @@ func (s *session) removeStream(id frame.StreamId) {
 	s.streams.Delete(id)
 }
 
-type writeReq struct {
-	f   frame.Frame
-	err chan error
-}
-
-var pool = make(chan chan error, 1024)
-
-func poolGet() any {
-	select {
-	case item := <-pool:
-		return item
-	default:
-		return make(chan error, 1)
-	}
-}
-
-func poolPut(x any) {
-	select {
-	case pool <- x.(chan error):
-	default:
-	}
-}
-
-// timerPool holds stopped timers for writeFrame, so that a stream with a
-// write deadline does not allocate a timer and its channel for every frame.
+// timerPool holds stopped timers, so that a stream with a write deadline
+// does not allocate a timer and its channel for every Write.
 var timerPool sync.Pool
 
 func getTimer(d time.Duration) *time.Timer {
@@ -269,7 +248,8 @@ func getTimer(d time.Duration) *time.Timer {
 	return time.NewTimer(d)
 }
 
-func putTimer(t *time.Timer) {
+// stopTimer stops t and makes sure that it has nothing in its channel.
+func stopTimer(t *time.Timer) {
 	if !t.Stop() {
 		// The timer has fired. Whether its value was consumed or not, make
 		// sure it is not there for the next user to find. (Timer channels
@@ -280,46 +260,46 @@ func putTimer(t *time.Timer) {
 		default:
 		}
 	}
+}
+
+func putTimer(t *time.Timer) {
+	stopTimer(t)
 	timerPool.Put(t)
 }
 
-// writeFrame writes the given frame to the framer and returns the error from the write operation
+// writeFrame queues a frame, once there is room for it, and waits until it
+// has been written to the transport, or dl passes.
 func (s *session) writeFrame(f frame.Frame, dl time.Time) error {
-	var timeout <-chan time.Time
-	if !dl.IsZero() {
-		t := getTimer(time.Until(dl))
-		defer putTimer(t)
-		timeout = t.C
+	var w waiter
+	defer w.release()
+	q := &s.sq
+	for {
+		q.mu.Lock()
+		if q.err != nil {
+			q.mu.Unlock()
+			return sessionClosed
+		}
+		if q.queued < sendBufferSize {
+			break
+		}
+		room := q.roomLocked()
+		q.mu.Unlock()
+		if err := w.wait(s, room, nil, dl); err != nil {
+			return err
+		}
 	}
-	req := writeReq{f: f, err: poolGet().(chan error)}
-	select {
-	case s.writeFrames <- req:
-	case <-s.dead:
-		return sessionClosed
-	case <-timeout:
-		return writeTimeout
-	}
-	select {
-	case err := <-req.err:
-		poolPut(req.err)
+	seq, err := s.commitLocked(f)
+	if err != nil {
 		return err
-	case <-timeout:
-		return writeTimeout
-	case <-s.dead:
-		return sessionClosed
 	}
+	return s.waitFlushed(&w, seq, dl)
 }
 
-// like writeFrame but it returns immediately, do not use with any frame/buffer that will be reused
-// or free'd
+// writeFrameAsync queues a control frame and returns. It never waits, so it
+// is safe to call from the reader goroutine.
 func (s *session) writeFrameAsync(f frame.Frame) error {
-	req := writeReq{f: f}
-	select {
-	case s.writeFrames <- req:
-		return nil
-	case <-s.dead:
-		return sessionClosed
-	}
+	_, err := s.commitControl(f)
+	return err
 }
 
 // die closes the session cleanly with the given error and protocol error code
@@ -340,6 +320,11 @@ func (s *session) die(err error) error {
 
 	// yay, we're dead
 	s.dieErr = err
+	s.sq.mu.Lock()
+	if s.sq.err == nil {
+		s.sq.err = sessionClosed
+	}
+	s.sq.mu.Unlock()
 	close(s.dead)
 
 	// close the transport
@@ -356,27 +341,6 @@ func (s *session) die(err error) error {
 ////////////////////////////////
 // internal methods
 ////////////////////////////////
-
-func (s *session) writer() {
-	defer s.recoverPanic("writer()")
-	for {
-		select {
-		case req := <-s.writeFrames:
-			err := fromFrameError(s.framer.WriteFrame(req.f))
-			if req.err != nil {
-				// Note: Can never block. req.err is always pulled from the pool
-				//       of error channels that are created with a buffer of 1.
-				req.err <- err
-			}
-			if err != nil {
-				// any write error kills the session
-				_ = s.die(err)
-			}
-		case <-s.dead:
-			return
-		}
-	}
-}
 
 // reader() reads frames from the underlying transport and handles passes them to handleFrame
 func (s *session) reader() {

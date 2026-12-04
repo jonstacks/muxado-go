@@ -296,7 +296,7 @@ func genCert(cn string, parent *x509.Certificate, parentKey *ecdsa.PrivateKey) (
 }
 
 func listener() (net.Listener, int) {
-	l, err := net.Listen("tcp", ":0")
+	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		panic(err)
 	}

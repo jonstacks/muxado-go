@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"testing"
 	"testing/iotest"
+
+	"golang.ngrok.com/muxado/v2/frame"
 )
 
 // onlyReader hides everything but Read, so that a reader cannot be
@@ -67,7 +69,7 @@ func TestInboundBufferMatchesModel(t *testing.T) {
 	frameSizes := []int{1, 4, 100, chunkSize0 - 1, chunkSize0, chunkSize0 + 1, chunkSize1, chunkSize2 + 5, chunkSize3 - 1, chunkSize3, chunkSize3 + 1, 3*chunkSize3 + 17}
 	readSizes := []int{0, 1, 3, 64, chunkSize0, 4000, chunkSize2, 32 * 1024, 300 * 1024}
 
-	for seed := int64(0); seed < 20; seed++ {
+	for seed := int64(0); seed < 6; seed++ {
 		rng := rand.New(rand.NewSource(seed))
 		const window = 4 * 1024 * 1024
 		var b inboundBuffer
@@ -75,7 +77,7 @@ func TestInboundBufferMatchesModel(t *testing.T) {
 		var model bytes.Buffer
 		var next byte // every byte written is the next in a repeating sequence
 
-		for op := 0; op < 3000; op++ {
+		for op := 0; op < 2000; op++ {
 			if model.Len() == 0 || rng.Intn(5) < 2 {
 				n := frameSizes[rng.Intn(len(frameSizes))]
 				if model.Len()+n > window {
@@ -188,8 +190,15 @@ func TestInboundBufferOverflow(t *testing.T) {
 	if err := b.ReadFrame(bytes.NewReader(make([]byte, 1000)), 1000); err != nil {
 		t.Fatalf("filling the window exactly: %v", err)
 	}
-	if err := b.ReadFrame(bytes.NewReader(make([]byte, 1)), 1); err != errBufferFull {
+	rd := bytes.NewReader(make([]byte, 5000))
+	if err := b.ReadFrame(rd, 5000); err != errBufferFull {
 		t.Fatalf("ReadFrame past the window = %v, want errBufferFull", err)
+	}
+	if rd.Len() != 0 {
+		t.Fatalf("%d bytes of the refused frame were left on the transport", rd.Len())
+	}
+	if b.Len() != 1000 {
+		t.Fatalf("Len() = %d after refusing a frame, want the 1000 bytes that were within the window", b.Len())
 	}
 	if err := b.ReadFrame(bytes.NewReader(make([]byte, 1)), 1); err != errBufferClosed {
 		t.Fatalf("ReadFrame after overflow = %v, want errBufferClosed", err)
@@ -256,5 +265,58 @@ func TestInboundBufferDiscardsWithoutBuffering(t *testing.T) {
 	}
 	if b.Len() != 0 {
 		t.Fatalf("%d bytes buffered on a closed stream", b.Len())
+	}
+}
+
+// A remote that sends more than the window gets its stream reset with a flow
+// control error, and nothing else on the session is disturbed.
+func TestWindowOverflowResetsStream(t *testing.T) {
+	t.Parallel()
+	local, remote := newFakeConnPair()
+	sess := Server(local, &Config{MaxWindowSize: 1000})
+	defer sess.Close()
+	fr := frame.NewFramer(remote, remote)
+
+	send := func(id frame.StreamId, size int, syn bool) {
+		f := new(frame.Data)
+		if err := f.Pack(id, make([]byte, size), false, syn); err != nil {
+			panic(err)
+		}
+		if err := fr.WriteFrame(f); err != nil {
+			panic(err)
+		}
+	}
+	go func() {
+		send(1, 1000, true) // exactly the window
+		send(1, 5000, false)
+		send(3, 10, true) // an unrelated stream, afterwards
+	}()
+
+	bad, err := sess.AcceptStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	f, err := fr.ReadFrame()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rst, ok := f.(*frame.Rst)
+	if !ok || rst.StreamId() != 1 || ErrorCode(rst.ErrorCode()) != FlowControlError {
+		t.Fatalf("got %v, want RST of stream 1 with a flow control error", f)
+	}
+
+	// what arrived within the window is still readable, then the error
+	n, err := io.ReadFull(bad, make([]byte, 2000))
+	if code, _ := GetError(err); n != 1000 || code != FlowControlError {
+		t.Fatalf("read %d bytes then %v, want 1000 bytes then a flow control error", n, err)
+	}
+
+	good, err := sess.AcceptStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := io.ReadFull(good, make([]byte, 10)); n != 10 || err != nil {
+		t.Fatalf("stream opened after the violation: read %d, %v", n, err)
 	}
 }

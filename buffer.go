@@ -82,6 +82,17 @@ func (b *inboundBuffer) ReadFrame(rd io.Reader, n int) (err error) {
 		return err
 	}
 
+	if b.size+n > b.maxSize {
+		// The remote is sending more than the window it was given. Refuse
+		// the frame before buffering any of it: its size is whatever the
+		// remote chose, up to 16MB, and not ours to pay for. It still has to
+		// be consumed to get to the next frame.
+		b.err = errBufferFull
+		b.cond.Broadcast()
+		_, _ = io.Copy(io.Discard, rd)
+		return errBufferFull
+	}
+
 	for n > 0 && err == nil {
 		// append to the newest chunk if it has room, else start another
 		if len(b.chunks) == b.head || len(b.last()) == cap(b.last()) {
@@ -103,11 +114,6 @@ func (b *inboundBuffer) ReadFrame(rd io.Reader, n int) (err error) {
 		// session to discover when it tries to read the next one; here it
 		// only means that there is no more of this frame to buffer.
 		err = nil
-	}
-
-	if b.size > b.maxSize {
-		err = errBufferFull
-		b.err = errBufferFull
 	}
 
 	b.cond.Broadcast()

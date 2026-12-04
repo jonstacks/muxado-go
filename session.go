@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -254,11 +255,39 @@ func poolPut(x any) {
 	}
 }
 
+// timerPool holds stopped timers for writeFrame, so that a stream with a
+// write deadline does not allocate a timer and its channel for every frame.
+var timerPool sync.Pool
+
+func getTimer(d time.Duration) *time.Timer {
+	if t, ok := timerPool.Get().(*time.Timer); ok {
+		t.Reset(d)
+		return t
+	}
+	return time.NewTimer(d)
+}
+
+func putTimer(t *time.Timer) {
+	if !t.Stop() {
+		// The timer has fired. Whether its value was consumed or not, make
+		// sure it is not there for the next user to find. (Timer channels
+		// are unbuffered as of Go 1.23, but a program can still ask for the
+		// old behaviour with GODEBUG=asynctimerchan=1.)
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	timerPool.Put(t)
+}
+
 // writeFrame writes the given frame to the framer and returns the error from the write operation
 func (s *session) writeFrame(f frame.Frame, dl time.Time) error {
 	var timeout <-chan time.Time
 	if !dl.IsZero() {
-		timeout = time.After(time.Until(dl))
+		t := getTimer(time.Until(dl))
+		defer putTimer(t)
+		timeout = t.C
 	}
 	req := writeReq{f: f, err: poolGet().(chan error)}
 	select {

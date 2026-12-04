@@ -29,3 +29,24 @@ func BenchmarkDiscardOnClosedStream(b *testing.B) {
 		_, _ = buf.ReadFrom(lr)
 	}
 }
+
+// BenchmarkWindowOverflow measures what it costs to receive a DATA frame
+// that does not fit in the stream's window: a 1MB frame against the default
+// 256KB window. One op is one such frame on a fresh stream.
+func BenchmarkWindowOverflow(b *testing.B) {
+	const frameSize = 1 << 20
+	payload := make([]byte, frameSize)
+	rd := bytes.NewReader(payload)
+	lr := &io.LimitedReader{R: onlyReader{rd}}
+	b.SetBytes(frameSize)
+	b.ReportAllocs()
+	for b.Loop() {
+		var buf inboundBuffer
+		buf.Init(0x40000)
+		rd.Reset(payload)
+		lr.N = frameSize
+		if _, err := buf.ReadFrom(lr); err != errBufferFull {
+			b.Fatalf("ReadFrom = %v, want errBufferFull", err)
+		}
+	}
+}

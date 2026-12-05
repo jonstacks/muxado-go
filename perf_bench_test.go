@@ -27,6 +27,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"flag"
 	"fmt"
 	"io"
 	"math/big"
@@ -166,11 +167,23 @@ func benchTLS(tb testing.TB) (net.Conn, net.Conn, *wireStats) {
 	return tc, ts, stats
 }
 
+// asyncWriteFlag runs the benchmarks, and TestHeadOfLine, with sessions that
+// use Config.AsyncWrite, so that one test binary can measure both write
+// modes under the same benchmark names:
+//
+//	go test -run '^$' -bench Echo . -asyncwrite
+var asyncWriteFlag = flag.Bool("asyncwrite", false, "benchmark sessions with Config.AsyncWrite")
+
+// benchConfig is the Config that benchmark sessions use.
+func benchConfig() *Config {
+	return &Config{AsyncWrite: *asyncWriteFlag}
+}
+
 // benchPair returns a connected client and server session.
 func benchPair(tb testing.TB, tr benchTransport) (client, server Session, stats *wireStats) {
 	c, s, stats := tr.dial(tb)
 	c, s = &readCountingConn{c, stats}, &readCountingConn{s, stats}
-	client, server = Client(c, nil), Server(s, nil)
+	client, server = Client(c, benchConfig()), Server(s, benchConfig())
 	tb.Cleanup(func() {
 		client.Close()
 		server.Close()

@@ -26,8 +26,10 @@ func (c *throttledConn) Write(p []byte) (int, error) {
 
 // TestHeadOfLine measures the round trip of a small message on one stream
 // while other streams on the session send as fast as a slow link allows.
-// It uses only the public API, so it can be run against any version. It
-// takes a while and reports rather than checks, so it only runs when asked:
+// It uses only the public API, so it can be run against any version (with
+// nil for the Configs where Config.AsyncWrite does not exist). It takes a
+// while and reports rather than checks, so it only runs when asked; add
+// -asyncwrite to measure sessions with Config.AsyncWrite:
 //
 //	MUXADO_HOL=1 go test -run TestHeadOfLine -v .
 func TestHeadOfLine(t *testing.T) {
@@ -39,8 +41,8 @@ func TestHeadOfLine(t *testing.T) {
 		for _, bulkWrite := range []int{32 << 10, 256 << 10} {
 			t.Run(fmt.Sprintf("bulk=%dx%dK", bulkStreams, bulkWrite>>10), func(t *testing.T) {
 				c, s := tcpPairForHOL(t)
-				client := Client(&throttledConn{c, rate}, nil)
-				server := Server(s, nil)
+				client := Client(&throttledConn{c, rate}, benchConfig())
+				server := Server(s, benchConfig())
 				defer client.Close()
 				defer server.Close()
 

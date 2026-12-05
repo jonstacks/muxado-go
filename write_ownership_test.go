@@ -133,10 +133,12 @@ func TestFailedWriteSpendsNoWindowOrSyn(t *testing.T) {
 	sess := Client(trans, &Config{MaxWindowSize: window})
 	defer sess.Close()
 
-	// hold the transport, and fill the send queue
+	// Hold the transport, and fill the send queue. The writer takes what is
+	// queued when it first wakes, up to a little over sendBufferSize, and
+	// then waits on the transport: queue enough that the rest fills it.
 	trans.hold()
 	var wg sync.WaitGroup
-	for i := 0; i < 2*sendBufferSize/window; i++ {
+	for i := 0; i < 3*sendBufferSize/window; i++ {
 		str, err := sess.OpenStream()
 		if err != nil {
 			t.Fatal(err)
@@ -151,8 +153,12 @@ func TestFailedWriteSpendsNoWindowOrSyn(t *testing.T) {
 	}
 	q := &sess.(*session).sq
 	for start := time.Now(); ; time.Sleep(time.Millisecond) {
+		// Once the writer is waiting on the transport, nothing takes from
+		// the queue, so a full queue stays full. Before then, the writer
+		// could take it all just after it was seen full.
+		writing := len(trans.recorded()) > 0
 		q.mu.Lock()
-		full := q.queued >= sendBufferSize
+		full := writing && q.queued >= sendBufferSize
 		q.mu.Unlock()
 		if full {
 			break

@@ -276,9 +276,7 @@ func (s *session) writeFrame(f frame.Frame, dl time.Time) error {
 	}
 	var w waiter
 	defer w.release()
-	return s.waitFlushed(seq, func(ch <-chan struct{}) error {
-		return w.wait(s, ch, nil, dl)
-	})
+	return s.waitFlushed(&w, seq, nil, dl)
 }
 
 // writeFrameAsync queues a control frame and returns. It never waits, so it

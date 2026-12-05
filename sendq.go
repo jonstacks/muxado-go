@@ -66,9 +66,14 @@ type sendQueue struct {
 	// unlocked.
 	frData frame.Data
 
-	room  chan struct{} // closed when the writer takes what is queued; nil if nobody waits
-	flush chan struct{} // closed when the writer has written what it took; nil if nobody waits
-	wake  chan struct{} // tells the writer that there is something to write
+	// Channels to signal when the writer next takes what is queued (and so
+	// makes room), and when it has next written what it took. Each is a
+	// waiter's own channel, with a buffer of one, so that waiting does not
+	// allocate.
+	roomWaiters  []chan struct{}
+	flushWaiters []chan struct{}
+
+	wake chan struct{} // tells the writer that there is something to write
 }
 
 func (q *sendQueue) init() {
@@ -104,22 +109,16 @@ func (q *sendQueue) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// roomLocked returns a channel that is closed when the writer next takes
-// what is queued.
-func (q *sendQueue) roomLocked() <-chan struct{} {
-	if q.room == nil {
-		q.room = make(chan struct{})
+// signal wakes every waiter in ws, and returns ws emptied.
+func signal(ws []chan struct{}) []chan struct{} {
+	for i, ch := range ws {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+		ws[i] = nil
 	}
-	return q.room
-}
-
-// flushLocked returns a channel that is closed when the writer has next
-// written what it took.
-func (q *sendQueue) flushLocked() <-chan struct{} {
-	if q.flush == nil {
-		q.flush = make(chan struct{})
-	}
-	return q.flush
+	return ws[:0]
 }
 
 func (q *sendQueue) wakeWriter() {
@@ -133,12 +132,13 @@ func (q *sendQueue) wakeWriter() {
 // caller's deadline however many times it waits.
 type waiter struct {
 	timer *time.Timer
-	dl    time.Time // the deadline that timer is set for
+	dl    time.Time     // the deadline that timer is set for
+	ch    chan struct{} // to be signalled on, for a caller that has none of its own
 }
 
-// wait blocks until ch or kick is signalled. It returns writeTimeout if dl
-// passes first, and sessionClosed if the session dies.
-func (w *waiter) wait(s *session, ch, kick <-chan struct{}, dl time.Time) error {
+// wait blocks until ch is signalled. It returns writeTimeout if dl passes
+// first, and sessionClosed if the session dies.
+func (w *waiter) wait(s *session, ch <-chan struct{}, dl time.Time) error {
 	var timeout <-chan time.Time
 	if !dl.IsZero() {
 		if w.timer == nil || !dl.Equal(w.dl) {
@@ -158,8 +158,6 @@ func (w *waiter) wait(s *session, ch, kick <-chan struct{}, dl time.Time) error 
 	}
 	select {
 	case <-ch:
-		return nil
-	case <-kick:
 		return nil
 	case <-timeout:
 		return writeTimeout
@@ -268,9 +266,10 @@ func (s *session) sendData(st *stream, buf []byte, fin bool) (n int, err error) 
 				return n, closeError
 			}
 			if q.queued >= sendBufferSize {
-				room := q.roomLocked()
+				kick, _ := st.windowImpl.kick()
+				q.roomWaiters = append(q.roomWaiters, kick)
 				q.mu.Unlock()
-				if err := st.wait(s, &w, room, false); err != nil {
+				if err := st.wait(s, &w, false); err != nil {
 					return n, err
 				}
 				continue
@@ -278,7 +277,7 @@ func (s *session) sendData(st *stream, buf []byte, fin bool) (n int, err error) 
 		}
 
 		want := min(remaining, maxDataFrame)
-		got, windowReady, err := st.windowImpl.tryDecrement(want)
+		got, _, err := st.windowImpl.tryDecrement(want)
 		if err != nil {
 			q.mu.Unlock()
 			return n, err
@@ -286,7 +285,7 @@ func (s *session) sendData(st *stream, buf []byte, fin bool) (n int, err error) 
 		if want > 0 && got == 0 {
 			// out of window: wait for the remote to grant more
 			q.mu.Unlock()
-			if err := st.wait(s, &w, windowReady, false); err != nil {
+			if err := st.wait(s, &w, false); err != nil {
 				return n, err
 			}
 			continue
@@ -326,15 +325,23 @@ func (s *session) sendData(st *stream, buf []byte, fin bool) (n int, err error) 
 	// Write does not return until its bytes have been written to the
 	// transport. On a timeout here, all n bytes are queued and will be
 	// sent: n says so.
-	return n, s.waitFlushed(seq, func(ch <-chan struct{}) error {
-		return st.wait(s, &w, ch, true)
-	})
+	return n, s.waitFlushed(&w, seq, st, time.Time{})
 }
 
 // waitFlushed waits until everything up to seq has been written to the
-// transport. It waits with wait, which may give up by returning an error.
-func (s *session) waitFlushed(seq uint64, wait func(<-chan struct{}) error) error {
+// transport. It waits on behalf of st's Write if st is not nil, and gives up
+// as that does, and otherwise until dl.
+func (s *session) waitFlushed(w *waiter, seq uint64, st *stream, dl time.Time) error {
 	q := &s.sq
+	var ch chan struct{}
+	if st != nil {
+		ch, _ = st.windowImpl.kick()
+	} else {
+		if w.ch == nil {
+			w.ch = make(chan struct{}, 1)
+		}
+		ch = w.ch
+	}
 	for {
 		q.mu.Lock()
 		if q.flushed >= seq {
@@ -345,9 +352,15 @@ func (s *session) waitFlushed(seq uint64, wait func(<-chan struct{}) error) erro
 			q.mu.Unlock()
 			return sessionClosed
 		}
-		ch := q.flushLocked()
+		q.flushWaiters = append(q.flushWaiters, ch)
 		q.mu.Unlock()
-		if err := wait(ch); err != nil {
+		var err error
+		if st != nil {
+			err = st.wait(s, w, true)
+		} else {
+			err = w.wait(s, ch, dl)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -369,10 +382,7 @@ func (s *session) writer() {
 		q.mu.Lock()
 		chunks, n := q.chunks, q.queued
 		q.chunks, q.queued, q.control = spare, 0, 0
-		if q.room != nil {
-			close(q.room)
-			q.room = nil
-		}
+		q.roomWaiters = signal(q.roomWaiters)
 		q.mu.Unlock()
 
 		if n == 0 {
@@ -419,10 +429,7 @@ func (s *session) writer() {
 			// before die, so that its GOAWAY does not wait for us
 			q.err = err
 		}
-		if q.flush != nil {
-			close(q.flush)
-			q.flush = nil
-		}
+		q.flushWaiters = signal(q.flushWaiters)
 		q.mu.Unlock()
 
 		if err != nil {

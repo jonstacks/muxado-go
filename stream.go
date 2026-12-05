@@ -275,16 +275,17 @@ func (s *stream) write(buf []byte, fin bool) (n int, err error) {
 	return
 }
 
-// wait waits for ch on behalf of a Write. It gives up when the stream's
-// write deadline passes, when the stream is closed, or when the session
-// dies. Unless the Write has queued everything and is waiting for it to be
-// written, it also gives up when the stream is reset: what is queued is
-// sent whatever happens, and once it has been sent the Write has done what
-// it was asked to.
-func (s *stream) wait(sess *session, w *waiter, ch <-chan struct{}, queued bool) error {
-	// Close, SetWriteDeadline and a reset signal kick, which exists now, so
-	// whatever they change from here on wakes us. Check what they may have
-	// changed before it existed.
+// wait waits on behalf of a Write for the stream's window channel, which
+// is signalled when the window changes, by Close and SetWriteDeadline, and by
+// the session's writer when the Write has asked it to. It gives up when the
+// stream's write deadline passes, when the stream is closed, or when the
+// session dies. Unless the Write has queued everything and is waiting for it
+// to be written, it also gives up when the stream is reset: what is queued
+// is sent whatever happens, and once it has been sent the Write has done
+// what it was asked to.
+func (s *stream) wait(sess *session, w *waiter, queued bool) error {
+	// Whatever changes from here on signals kick, which exists now. Check
+	// what may have changed before it existed.
 	kick, err := s.windowImpl.kick()
 	if s.closing.Load() {
 		return closeError
@@ -292,7 +293,7 @@ func (s *stream) wait(sess *session, w *waiter, ch <-chan struct{}, queued bool)
 	if err != nil && !queued {
 		return err
 	}
-	return w.wait(sess, ch, kick, s.getWriteDeadline())
+	return w.wait(sess, kick, s.getWriteDeadline())
 }
 
 // sendWindowUpdate sends a window increment frame

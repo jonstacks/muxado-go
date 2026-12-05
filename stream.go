@@ -97,6 +97,84 @@ func (s *stream) Read(buf []byte) (int, error) {
 	return n, err
 }
 
+// writeToEarlyCredit is the most data that WriteTo credits the remote with
+// before passing it on: the size of the buffer that io.Copy reads through.
+const writeToEarlyCredit = 32 << 10
+
+// WriteTo writes what the remote sends on the stream to w, as it arrives,
+// until the remote closes the stream or an error occurs. It implements
+// io.WriterTo, so that io.Copy from a stream writes straight from the
+// stream's receive buffer instead of copying through a buffer of its own.
+//
+// It returns the number of bytes written to w. Like Read, it ends at the
+// stream's read deadline, with os.ErrDeadlineExceeded, and when the stream is
+// closed or reset. When the remote has closed the stream it returns a nil
+// error, as io.Copy does. If w fails, what WriteTo took from the stream for
+// that write is lost, as it would be from io.Copy's buffer.
+func (s *stream) WriteTo(w io.Writer) (total int64, err error) {
+	var arr [8][]byte
+	var bufs net.Buffers
+	for {
+		chunks, off, k, ack, err := s.bufImpl.take(arr[:0], writeToEarlyCredit)
+		if err != nil {
+			if err == io.EOF {
+				err = nil
+			}
+			return total, err
+		}
+		// Credit for a small take goes out before the data is passed on,
+		// as Read's would, so that the remote need not wait for w. A large
+		// one is credited only once w has it, so that a stream whose
+		// destination is stuck holds no more than a stream copied through
+		// io.Copy's buffer would: the window, and one buffer's worth.
+		late := k > writeToEarlyCredit
+		if ack > 0 {
+			s.sendWindowUpdate(uint32(ack))
+		}
+		var werr error
+		if len(chunks) == 1 {
+			var n int
+			n, werr = w.Write(chunks[0][off:])
+			if werr == nil && n != k {
+				werr = io.ErrShortWrite
+			}
+			total += int64(n)
+		} else {
+			// Data that arrived in small frames is in many small chunks.
+			// A destination that can take them in one write (a
+			// *net.TCPConn, with writev) does, as it would take one write
+			// from io.Copy's buffer; any other gets a write per chunk.
+			bufs = append(bufs[:0], chunks...)
+			bufs[0] = bufs[0][off:]
+			v := bufs // WriteTo consumes the slice it is called on
+			var n int64
+			n, werr = v.WriteTo(w)
+			if werr == nil && n != int64(k) {
+				werr = io.ErrShortWrite
+			}
+			total += n
+			clear(bufs)
+		}
+		// Chunks go back to the pool only once w has taken them all. A
+		// failed w may not be done with what it was given: leave that to
+		// the garbage collector rather than hand it to another stream.
+		for i, c := range chunks {
+			if werr == nil {
+				putChunk(c)
+			}
+			chunks[i] = nil
+		}
+		if late {
+			if ack := s.bufImpl.ackTaken(); ack > 0 {
+				s.sendWindowUpdate(uint32(ack))
+			}
+		}
+		if werr != nil {
+			return total, werr
+		}
+	}
+}
+
 // Close closes the stream in a manner that attempts to emulate a net.Conn's Close():
 //   - It calls CloseWrite() to half-close the stream on the remote side
 //   - It calls closeWith() so that all future Read/Write operations will fail

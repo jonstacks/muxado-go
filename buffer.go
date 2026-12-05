@@ -270,6 +270,61 @@ func (b *inboundBuffer) Read(p []byte) (n int, ack int, err error) {
 	return
 }
 
+// take waits like Read for unread data, then hands all of it over, with the
+// chunks that hold it, and leaves the buffer empty. It appends the chunks to
+// dst and returns them; the data starts off bytes into the first, and is n
+// bytes in all. The caller must give each chunk back, whole, with putChunk
+// once it is done with the data, or else leave it to the garbage collector.
+//
+// The data taken counts as consumed, as if it had been read. If it is at
+// most early bytes, ack is the credit to announce for it now, as Read would
+// for draining the buffer. Otherwise ack is 0, and the caller must announce
+// the credit with ackTaken once it has passed the data on: crediting a large
+// take before the data has left would let the remote fill the buffer again
+// while it is still held, so that a stream held up by its destination could
+// hold twice its window.
+func (b *inboundBuffer) take(dst [][]byte, early int) (chunks [][]byte, off, n, ack int, err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for {
+		if !b.deadline.IsZero() && time.Until(b.deadline) < 0 {
+			return dst, 0, 0, 0, os.ErrDeadlineExceeded
+		}
+		if b.size != 0 {
+			break
+		}
+		if b.err != nil {
+			return dst, 0, 0, 0, b.err
+		}
+		b.cond.Wait()
+	}
+	chunks = append(dst, b.chunks[b.head:]...)
+	off, n = b.off, b.size
+	clear(b.chunks)
+	b.chunks, b.head, b.off, b.size = b.chunks[:0], 0, 0, 0
+
+	b.unacked += n
+	if b.err != nil {
+		// as in Read: no credit once the remote has finished sending
+		b.unacked = 0
+	} else if n <= early {
+		ack, b.unacked = b.unacked, 0
+	}
+	return chunks, off, n, ack, nil
+}
+
+// ackTaken returns the credit to announce for data that take handed over
+// without crediting it, once that data has been passed on.
+func (b *inboundBuffer) ackTaken() (ack int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.err == nil {
+		ack = b.unacked
+	}
+	b.unacked = 0
+	return ack
+}
+
 func (b *inboundBuffer) SetError(err error) {
 	b.mu.Lock()
 	b.err = err

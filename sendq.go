@@ -26,11 +26,12 @@ const (
 	// frameHeaderSize is the size of every frame's header.
 	frameHeaderSize = 8
 
-	// maxControlBacklog is how many bytes of RST and GOAWAY frames, which
-	// never wait for room, may be queued and waiting for the writer before
-	// the session gives up on a peer that is not reading what it is sent.
-	// A peer can provoke a RST at will, for example with DATA for a stream
-	// that does not exist.
+	// maxControlBacklog is how many bytes of RST and GOAWAY frames and bare
+	// FINs, which never wait for room, may be queued and waiting for the
+	// writer before the session gives up on a peer that is not reading what
+	// it is sent. A peer can provoke a RST at will, for example with DATA
+	// for a stream that does not exist, and a FIN by opening streams that
+	// the application accepts and closes.
 	//
 	// WNDINC frames do not count: one is sent for each Read, and a peer
 	// can only send as much as the window credit that it has been sent,
@@ -54,7 +55,7 @@ type sendQueue struct {
 
 	chunks  [][]byte // queued bytes, oldest first; all chunks but the last are full
 	queued  int      // bytes in chunks
-	control int      // bytes of RST and GOAWAY frames in chunks
+	control int      // bytes of frames in chunks that count toward maxControlBacklog
 	expect  int      // size of the frame being serialized, to size a new chunk for it
 	err     error    // set once nothing more can be sent
 
@@ -246,6 +247,20 @@ func (s *session) queued(err error) error {
 	return nil
 }
 
+// chargeControlLocked counts n bytes of a frame that does not wait for room
+// toward maxControlBacklog. If the backlog is already past it, the peer is
+// not reading: it fails the queue and returns the error, with which the
+// caller must end the session once it has unlocked the queue.
+func (q *sendQueue) chargeControlLocked(n int) error {
+	if q.control > maxControlBacklog {
+		err := newErr(EnhanceYourCalm, errControlBacklog)
+		q.err = err
+		return err
+	}
+	q.control += n
+	return nil
+}
+
 // commitControl queues a control frame. It never waits, so it is safe to
 // call from the reader goroutine. If the peer has let RST and GOAWAY frames
 // pile up past maxControlBacklog, the session is closed.
@@ -257,14 +272,11 @@ func (s *session) commitControl(f frame.Frame) (uint64, error) {
 		return 0, sessionClosed
 	}
 	if f.Type() != frame.TypeWndInc {
-		if q.control > maxControlBacklog {
-			err := newErr(EnhanceYourCalm, errControlBacklog)
-			q.err = err
+		if err := q.chargeControlLocked(frameHeaderSize + int(f.Length())); err != nil {
 			q.mu.Unlock()
 			_ = s.die(err)
 			return 0, err
 		}
-		q.control += frameHeaderSize + int(f.Length())
 	}
 	seq, err := s.queueLocked(f)
 	q.mu.Unlock()
@@ -300,8 +312,15 @@ func (s *session) sendData(st *stream, buf []byte, fin bool) (n int, err error) 
 			return n, sessionClosed
 		}
 		// A bare FIN is 8 bytes and never waits, so closing a stream never
-		// waits on the transport.
-		if remaining > 0 {
+		// waits on the transport. Like a control frame, it counts toward
+		// the backlog that a peer that does not read can build up.
+		if remaining == 0 {
+			if err := q.chargeControlLocked(frameHeaderSize); err != nil {
+				q.mu.Unlock()
+				_ = s.die(err)
+				return n, err
+			}
+		} else {
 			if st.closing.Load() {
 				q.mu.Unlock()
 				return n, closeError

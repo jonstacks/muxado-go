@@ -555,3 +555,99 @@ func TestSignalDropsLargeWaiterList(t *testing.T) {
 		}
 	}
 }
+
+// A peer that opens streams, which the application accepts and closes, and
+// never reads, makes the session queue a FIN for every stream. Those count
+// toward the same bound as RST and GOAWAY frames.
+func TestFinBacklogIsBounded(t *testing.T) {
+	t.Parallel()
+	r, w := io.Pipe()
+	trans := &readOnlyTransport{r: r, closed: make(chan struct{})}
+	sess := Server(trans, nil)
+	defer sess.Close()
+	go func() {
+		for {
+			st, err := sess.AcceptStream()
+			if err != nil {
+				return
+			}
+			_ = st.Close()
+		}
+	}()
+
+	go func() {
+		fr := frame.NewFramer(nil, w)
+		var d frame.Data
+		// each FIN is 8 bytes: this is twice what it takes
+		for i := 0; i < 2*maxControlBacklog/frameHeaderSize; i++ {
+			_ = d.Pack(frame.StreamId(2*i+1), nil, false, true)
+			if err := fr.WriteFrame(&d); err != nil {
+				return
+			}
+		}
+	}()
+
+	done := make(chan error, 1)
+	go func() {
+		err, _, _ := sess.Wait()
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if code, _ := GetError(err); code != EnhanceYourCalm {
+			t.Fatalf("session died with %v, want EnhanceYourCalm", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("session still alive with its FINs piling up")
+	}
+	q := &sess.(*session).sq
+	q.mu.Lock()
+	queued := q.queued
+	q.mu.Unlock()
+	if queued > maxControlBacklog+64 {
+		t.Fatalf("%d bytes queued, more than the bound", queued)
+	}
+}
+
+// Closing many streams, on a transport that keeps up, never comes near the
+// bound.
+func TestManyShortStreamsDoNotTripControlBacklog(t *testing.T) {
+	t.Parallel()
+	a, b := net.Pipe()
+	client := Client(a, nil)
+	server := Server(b, nil)
+	defer client.Close()
+	defer server.Close()
+	go func() {
+		for {
+			st, err := server.AcceptStream()
+			if err != nil {
+				return
+			}
+			go func() {
+				_, _ = io.Copy(io.Discard, st)
+				_ = st.Close()
+			}()
+		}
+	}()
+	// more FINs than the bound would hold if they were all queued at once
+	n := maxControlBacklog/frameHeaderSize + 1024
+	for i := 0; i < n; i++ {
+		st, err := client.OpenStream()
+		if err != nil {
+			t.Fatalf("stream %d: %v", i, err)
+		}
+		if err := st.Close(); err != nil {
+			t.Fatalf("stream %d: %v", i, err)
+		}
+	}
+	// the session is still usable
+	st, err := client.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	_ = st.Close()
+}

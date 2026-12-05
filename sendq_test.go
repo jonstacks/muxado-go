@@ -406,3 +406,152 @@ func TestTCPStreamsArriveIntact(t *testing.T) {
 		}
 	}
 }
+
+// waitForQueue polls the session's send queue until cond, which is called
+// with the queue locked, holds.
+func waitForQueue(t *testing.T, sess Session, cond func(q *sendQueue) bool) {
+	t.Helper()
+	q := &sess.(*session).sq
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		q.mu.Lock()
+		ok := cond(q)
+		q.mu.Unlock()
+		if ok {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("timed out waiting on the send queue")
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// writeSignalTransport closes writing when it is first written to.
+type writeSignalTransport struct {
+	*readOnlyTransport
+	writing chan struct{}
+	once    sync.Once
+}
+
+func (t *writeSignalTransport) Write(p []byte) (int, error) {
+	t.once.Do(func() { close(t.writing) })
+	return t.readOnlyTransport.Write(p)
+}
+
+// countWaiter returns how many times ch is in ws.
+func countWaiter(ws []chan struct{}, ch chan struct{}) (n int) {
+	for _, c := range ws {
+		if c == ch {
+			n++
+		}
+	}
+	return n
+}
+
+// sendWndIncs sends n WNDINC frames of 1 for id, each of which wakes a Write
+// waiting on that stream.
+func sendWndIncs(t *testing.T, w io.Writer, id uint32, n int) {
+	t.Helper()
+	fr := frame.NewFramer(nil, w)
+	var f frame.WndInc
+	if err := f.Pack(frame.StreamId(id), 1); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < n; i++ {
+		if err := fr.WriteFrame(&f); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A Write waiting for its bytes to be written is woken by every WNDINC for
+// its stream. A peer that sends them, and never reads, must not grow the
+// list of waiters to be signalled when the writer next finishes a write.
+func TestFlushWaitersDoNotGrowOnWakeups(t *testing.T) {
+	t.Parallel()
+	r, w := io.Pipe()
+	trans := &readOnlyTransport{r: r, closed: make(chan struct{})}
+	sess := Client(trans, nil)
+	defer sess.Close()
+	str, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _, _ = str.Write([]byte("hello")) }()
+	waitForQueue(t, sess, func(q *sendQueue) bool { return len(q.flushWaiters) > 0 })
+
+	sendWndIncs(t, w, str.Id(), 20000)
+
+	q := &sess.(*session).sq
+	q.mu.Lock()
+	n := len(q.flushWaiters)
+	q.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d flush waiters for one waiting Write", n)
+	}
+}
+
+// The same for a Write waiting for room in the send queue.
+func TestRoomWaitersDoNotGrowOnWakeups(t *testing.T) {
+	t.Parallel()
+	r, w := io.Pipe()
+	trans := &readOnlyTransport{r: r, closed: make(chan struct{})}
+	writing := &writeSignalTransport{readOnlyTransport: trans, writing: make(chan struct{})}
+	sess := Client(writing, nil)
+	defer sess.Close()
+	a, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// a fills the send queue. Once the writer is stuck in its first
+	// transport write, nothing takes from the queue, so a full queue stays
+	// full. The writer took a little over sendBufferSize at most, so a
+	// queues enough that the rest still fills it. b then waits for room.
+	bch, _ := b.(*stream).windowImpl.kick()
+	go func() { _, _ = a.Write(make([]byte, 3*sendBufferSize)) }()
+	<-writing.writing
+	waitForQueue(t, sess, func(q *sendQueue) bool { return q.queued >= sendBufferSize })
+	go func() { _, _ = b.Write([]byte("x")) }()
+	waitForQueue(t, sess, func(q *sendQueue) bool { return countWaiter(q.roomWaiters, bch) > 0 })
+
+	sendWndIncs(t, w, b.Id(), 20000)
+
+	q := &sess.(*session).sq
+	q.mu.Lock()
+	n := countWaiter(q.roomWaiters, bch)
+	q.mu.Unlock()
+	if n != 1 {
+		t.Fatalf("%d room waiters for one waiting Write", n)
+	}
+}
+
+// Signalling a waiter list empties it, and does not keep a large array
+// that a burst of waiters left behind.
+func TestSignalDropsLargeWaiterList(t *testing.T) {
+	t.Parallel()
+	var gen uint64 = 1
+	ws := make([]chan struct{}, 0, 4*maxRetainedWaiters)
+	for i := 0; i < cap(ws); i++ {
+		ws = append(ws, make(chan struct{}, 1))
+	}
+	chs := append([]chan struct{}(nil), ws...)
+	ws = signal(ws, &gen)
+	if ws != nil {
+		t.Fatalf("kept a list with capacity %d", cap(ws))
+	}
+	if gen != 2 {
+		t.Fatalf("generation %d after a signal, want 2", gen)
+	}
+	for i, ch := range chs {
+		select {
+		case <-ch:
+		default:
+			t.Fatalf("waiter %d was not signalled", i)
+		}
+	}
+}

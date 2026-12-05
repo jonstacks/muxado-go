@@ -70,14 +70,41 @@ type sendQueue struct {
 	// makes room), and when it has next written what it took. Each is a
 	// waiter's own channel, with a buffer of one, so that waiting does not
 	// allocate.
+	//
+	// A waiter can be woken by other things than these signals (a stream's
+	// channel is also signalled on every WNDINC), so each list has a
+	// generation, which advances each time the list is signalled. A waiter
+	// records the generation that it last added its channel in, and does not
+	// add it again in the same one: a list holds at most one entry per
+	// waiter, however often a peer wakes it.
 	roomWaiters  []chan struct{}
 	flushWaiters []chan struct{}
+	roomGen      uint64
+	flushGen     uint64
 
 	wake chan struct{} // tells the writer that there is something to write
 }
 
 func (q *sendQueue) init() {
 	q.wake = make(chan struct{}, 1)
+	// a waiter's zero value must not match a generation
+	q.roomGen, q.flushGen = 1, 1
+}
+
+// waitReg records the generations of the send queue's waiter lists that a
+// waiter last added its channel in. It is protected by the queue's mu.
+type waitReg struct {
+	room, flush uint64
+}
+
+// addWaiter adds ch to ws unless the waiter that reg belongs to has already
+// added it since ws was last signalled. q.mu must be held.
+func addWaiter(ws []chan struct{}, gen uint64, reg *uint64, ch chan struct{}) []chan struct{} {
+	if *reg == gen {
+		return ws
+	}
+	*reg = gen
+	return append(ws, ch)
 }
 
 // Write appends bytes to the queue. It is only called by the Framer, from
@@ -109,14 +136,27 @@ func (q *sendQueue) Write(p []byte) (int, error) {
 	return n, nil
 }
 
-// signal wakes every waiter in ws, and returns ws emptied.
-func signal(ws []chan struct{}) []chan struct{} {
+// maxRetainedWaiters is the most capacity that a waiter list keeps once it
+// has been signalled, so that a burst of waiters does not hold on to a large
+// array for the life of the session.
+const maxRetainedWaiters = 64
+
+// signal wakes every waiter in ws, advances its generation, and returns ws
+// emptied.
+func signal(ws []chan struct{}, gen *uint64) []chan struct{} {
+	if len(ws) == 0 {
+		return ws
+	}
 	for i, ch := range ws {
 		select {
 		case ch <- struct{}{}:
 		default:
 		}
 		ws[i] = nil
+	}
+	*gen++
+	if cap(ws) > maxRetainedWaiters {
+		return nil
 	}
 	return ws[:0]
 }
@@ -134,6 +174,7 @@ type waiter struct {
 	timer *time.Timer
 	dl    time.Time     // the deadline that timer is set for
 	ch    chan struct{} // to be signalled on, for a caller that has none of its own
+	reg   waitReg       // where ch is registered, for a caller that has none of its own
 }
 
 // wait blocks until ch is signalled. It returns writeTimeout if dl passes
@@ -267,7 +308,7 @@ func (s *session) sendData(st *stream, buf []byte, fin bool) (n int, err error) 
 			}
 			if q.queued >= sendBufferSize {
 				kick, _ := st.windowImpl.kick()
-				q.roomWaiters = append(q.roomWaiters, kick)
+				q.roomWaiters = addWaiter(q.roomWaiters, q.roomGen, &st.sqReg.room, kick)
 				q.mu.Unlock()
 				if err := st.wait(s, &w, false); err != nil {
 					return n, err
@@ -334,13 +375,16 @@ func (s *session) sendData(st *stream, buf []byte, fin bool) (n int, err error) 
 func (s *session) waitFlushed(w *waiter, seq uint64, st *stream, dl time.Time) error {
 	q := &s.sq
 	var ch chan struct{}
+	var reg *waitReg
 	if st != nil {
 		ch, _ = st.windowImpl.kick()
+		reg = &st.sqReg
 	} else {
 		if w.ch == nil {
 			w.ch = make(chan struct{}, 1)
 		}
 		ch = w.ch
+		reg = &w.reg
 	}
 	for {
 		q.mu.Lock()
@@ -352,7 +396,7 @@ func (s *session) waitFlushed(w *waiter, seq uint64, st *stream, dl time.Time) e
 			q.mu.Unlock()
 			return sessionClosed
 		}
-		q.flushWaiters = append(q.flushWaiters, ch)
+		q.flushWaiters = addWaiter(q.flushWaiters, q.flushGen, &reg.flush, ch)
 		q.mu.Unlock()
 		var err error
 		if st != nil {
@@ -382,7 +426,7 @@ func (s *session) writer() {
 		q.mu.Lock()
 		chunks, n := q.chunks, q.queued
 		q.chunks, q.queued, q.control = spare, 0, 0
-		q.roomWaiters = signal(q.roomWaiters)
+		q.roomWaiters = signal(q.roomWaiters, &q.roomGen)
 		q.mu.Unlock()
 
 		if n == 0 {
@@ -429,7 +473,7 @@ func (s *session) writer() {
 			// before die, so that its GOAWAY does not wait for us
 			q.err = err
 		}
-		q.flushWaiters = signal(q.flushWaiters)
+		q.flushWaiters = signal(q.flushWaiters, &q.flushGen)
 		q.mu.Unlock()
 
 		if err != nil {

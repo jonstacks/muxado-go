@@ -41,6 +41,7 @@ type stream struct {
 	writeDeadline  time.Time      // deadline for writes
 	closing        atomic.Bool    // Close() has been called: abandon a Write in progress
 	finSent        bool           // a FIN has been queued (protected by writer)
+	sqReg          waitReg        // where the window channel waits on the send queue (protected by the session's sq.mu)
 	windowSize     uint32         // max window size
 	halfCloseMutex sync.Mutex     // synchornizes access to half-close tracking state
 	closedState    uint8          // used for determining when both in/out streams are closed

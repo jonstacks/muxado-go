@@ -15,17 +15,25 @@ import (
 // forEachWriteMode runs f as a subtest for each meaning of Write that a
 // session can be configured with: returning once the bytes are written to
 // the transport (the default), and returning once they are queued
-// (Config.AsyncWrite). config makes a Config for the mode with the given
-// window size, or the default size if it is 0.
+// (Config.AsyncWrite); each with a writer goroutine that runs for the life
+// of the session (the default) and one that runs only while there is
+// something to write (Config.OnDemandWriter). config makes a Config for the
+// mode with the given window size, or the default size if it is 0.
 func forEachWriteMode(t *testing.T, f func(t *testing.T, config func(window uint32) *Config)) {
 	t.Helper()
 	for _, mode := range []struct {
-		name  string
-		async bool
-	}{{"sync", false}, {"async", true}} {
+		name     string
+		async    bool
+		onDemand bool
+	}{
+		{"sync", false, false},
+		{"async", true, false},
+		{"sync+ondemand", false, true},
+		{"async+ondemand", true, true},
+	} {
 		t.Run(mode.name, func(t *testing.T) {
 			f(t, func(window uint32) *Config {
-				return &Config{MaxWindowSize: window, AsyncWrite: mode.async}
+				return &Config{MaxWindowSize: window, AsyncWrite: mode.async, OnDemandWriter: mode.onDemand}
 			})
 		})
 	}

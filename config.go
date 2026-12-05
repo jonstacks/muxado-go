@@ -63,6 +63,23 @@ type Config struct {
 	// Both ends of a session may use either mode; the wire is the same.
 	AsyncWrite bool
 
+	// OnDemandWriter runs the session's writer goroutine, which writes what
+	// streams have queued to the transport, only while there is something
+	// to write. It is started when something is queued and exits once it has
+	// written everything, so an idle session has one goroutine (its reader)
+	// rather than two. Default false.
+	//
+	// It saves a goroutine and its stack for each idle session, which counts
+	// on servers that hold many mostly idle sessions. The cost is starting a
+	// goroutine for each write that finds the writer gone. That shows when
+	// writes come one at a time, each written before the next is queued:
+	// up to about 10% more time per small message on a single stream over
+	// TLS in this package's benchmarks. When many streams are busy the
+	// writer seldom runs out of work, and it does not show. Nothing else
+	// changes: frames are written in the same order and as promptly, and
+	// the two ends of a session need not agree on this setting.
+	OnDemandWriter bool
+
 	// allow safe concurrent initialization
 	initOnce sync.Once
 

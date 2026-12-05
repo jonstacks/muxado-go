@@ -90,6 +90,9 @@ func TestWriteFrameRaceSessionDeath(t *testing.T) {
 // reading the timed-out DATA frame header.
 func TestWriteFrameRaceWriteDeadline(t *testing.T) {
 	forEachWriteMode(t, func(t *testing.T, config func(uint32) *Config) {
+		// each Close waits out its GOAWAY's time limit on a transport that
+		// is not read, so run the modes side by side
+		t.Parallel()
 		for range 50 {
 			cConn, sConn := net.Pipe()
 			srv := Server(sConn, config(0))

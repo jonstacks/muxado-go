@@ -87,7 +87,7 @@ func newSession(transport io.ReadWriteCloser, config *Config, isClient bool) Ses
 	}
 	// frames are serialized into the send queue, and the writer goroutine
 	// writes them from there to the transport
-	sess.sq.init()
+	sess.sq.init(config.OnDemandWriter)
 	// frames are read from the transport through a buffer that exists only
 	// while it holds bytes
 	sess.rd.src = transport
@@ -101,7 +101,9 @@ func newSession(transport io.ReadWriteCloser, config *Config, isClient bool) Ses
 		sess.remote.lastId.Add(1)
 	}
 	go sess.reader()
-	go sess.writer()
+	if !config.OnDemandWriter {
+		go sess.writer()
+	}
 	return sess
 }
 

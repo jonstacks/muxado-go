@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"sync"
@@ -801,7 +802,16 @@ func (t *panickyTransport) Close() error {
 // and does not wait for a GOAWAY that there is no writer left to write.
 func TestWriterPanicEndsSession(t *testing.T) {
 	t.Parallel()
-	sess := Client(&panickyTransport{closed: make(chan struct{})}, nil)
+	for _, onDemand := range []bool{false, true} {
+		t.Run(fmt.Sprintf("ondemand=%v", onDemand), func(t *testing.T) {
+			t.Parallel()
+			testWriterPanicEndsSession(t, &Config{OnDemandWriter: onDemand})
+		})
+	}
+}
+
+func testWriterPanicEndsSession(t *testing.T, config *Config) {
+	sess := Client(&panickyTransport{closed: make(chan struct{})}, config)
 	defer sess.Close()
 	str, err := sess.OpenStream()
 	if err != nil {

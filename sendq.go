@@ -110,11 +110,29 @@ type sendQueue struct {
 	flushWaiters []chan struct{}
 	flushGen     uint64
 
-	wake chan struct{} // tells the writer that there is something to write
+	// The writer goroutine either runs for the life of the session, and is
+	// told on wake that there is something to write, or, with onDemand, is
+	// started by whoever queues something while none is running, and exits
+	// as soon as it finds nothing left to write. running says whether one is
+	// running. It is set by the goroutine that starts one, and cleared by
+	// the writer itself, each in the critical section that queued something
+	// or that found nothing queued, so nothing queued is ever left without
+	// a writer.
+	wake     chan struct{} // tells a long-lived writer that there is something to write
+	onDemand bool          // the writer runs only while there is something to write (const)
+	running  bool          // an on-demand writer is running
+
+	// Only the writer goroutine uses these, and there is at most one at a
+	// time: an on-demand writer leaves them for the next.
+	spare [][]byte    // the chunk list to give the queue in exchange for the one taken
+	iov   net.Buffers // the chunks being written with one writev
 }
 
-func (q *sendQueue) init() {
-	q.wake = make(chan struct{}, 1)
+func (q *sendQueue) init(onDemand bool) {
+	q.onDemand = onDemand
+	if !onDemand {
+		q.wake = make(chan struct{}, 1)
+	}
 	// a waiter's zero value must not match a generation
 	q.flushGen = 1
 }
@@ -263,10 +281,31 @@ func signal(ws []chan struct{}, gen *uint64) []chan struct{} {
 	return ws[:0]
 }
 
-func (q *sendQueue) wakeWriter() {
-	select {
-	case q.wake <- struct{}{}:
-	default:
+// needWriterLocked is called, with q.mu held, by whatever has just queued
+// something for the writer to write. It reports whether the caller must start
+// an on-demand writer, with startWriter, once it has unlocked q.mu.
+func (q *sendQueue) needWriterLocked() bool {
+	if !q.onDemand || q.running || q.err != nil {
+		return false
+	}
+	q.running = true
+	return true
+}
+
+// startWriter makes sure that the writer will write what has just been
+// queued: it starts an on-demand writer if start (from needWriterLocked), or
+// else wakes the long-lived one. An on-demand writer that is already running
+// needs no telling: it looks for more before it exits.
+func (s *session) startWriter(start bool) {
+	q := &s.sq
+	switch {
+	case start:
+		go s.writer()
+	case !q.onDemand:
+		select {
+		case q.wake <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -352,12 +391,13 @@ func (s *session) writeFrameToQueue(f frame.Frame) (err error) {
 
 // queued finishes what queueLocked started, with the queue unlocked: it
 // wakes the writer, or ends the session if the frame could not be queued.
-func (s *session) queued(err error) error {
+// start is what needWriterLocked returned before the queue was unlocked.
+func (s *session) queued(err error, start bool) error {
 	if err != nil {
 		_ = s.die(err)
 		return err
 	}
-	s.sq.wakeWriter()
+	s.startWriter(start)
 	return nil
 }
 
@@ -402,8 +442,9 @@ func (s *session) commitControl(f frame.Frame) (uint64, error) {
 	if goAway {
 		q.goAwaySeq = seq
 	}
+	start := q.needWriterLocked()
 	q.mu.Unlock()
-	return seq, s.queued(err)
+	return seq, s.queued(err, start)
 }
 
 // queueCredit asks the writer to announce the window credit that st owes
@@ -416,8 +457,9 @@ func (s *session) queueCredit(st *stream) {
 	if q.err == nil {
 		q.credit = append(q.credit, st)
 	}
+	start := q.needWriterLocked()
 	q.mu.Unlock()
-	q.wakeWriter()
+	s.startWriter(start)
 }
 
 // queueCreditLocked queues a WNDINC frame for the credit that each listed
@@ -569,8 +611,9 @@ func (s *session) sendData(st *stream, buf []byte, fin bool) (n int, err error) 
 		}
 		q.frData = frame.Data{} // drop the reference to the caller's buffer
 		q.grantLocked()
+		start := q.needWriterLocked()
 		q.mu.Unlock()
-		if err := s.queued(err); err != nil {
+		if err := s.queued(err, start); err != nil {
 			return n, err
 		}
 
@@ -639,7 +682,9 @@ func (s *session) waitFlushed(w *waiter, seq uint64, st *stream, dl time.Time) e
 
 // writer writes whatever has been queued to the transport, as soon as it
 // can, in as few writes as it can. It never waits for more to arrive: what
-// is queued while it is writing goes out in its next write.
+// is queued while it is writing goes out in its next write. With nothing left
+// to write, a long-lived writer waits to be woken, and an on-demand writer
+// exits.
 func (s *session) writer() {
 	q := &s.sq
 	defer func() {
@@ -658,8 +703,6 @@ func (s *session) writer() {
 
 	// A *net.TCPConn can write all the chunks with one writev.
 	_, vectored := s.transport.(*net.TCPConn)
-	var iov net.Buffers
-	var spare [][]byte
 
 	for {
 		q.mu.Lock()
@@ -672,12 +715,20 @@ func (s *session) writer() {
 			return
 		}
 		chunks, n := q.chunks, q.queued
-		q.chunks, q.queued, q.control = spare, 0, 0
+		q.chunks, q.queued, q.control = q.spare, 0, 0
 		q.grantLocked()
+		if n == 0 && q.onDemand {
+			// Nothing to write. Whatever is queued from here on finds no
+			// writer running, and starts one.
+			q.spare = chunks[:0]
+			q.running = false
+			q.mu.Unlock()
+			return
+		}
 		q.mu.Unlock()
 
 		if n == 0 {
-			spare = chunks[:0]
+			q.spare = chunks[:0]
 			select {
 			case <-q.wake:
 				continue
@@ -689,10 +740,10 @@ func (s *session) writer() {
 		var err error
 		if vectored {
 			// WriteTo consumes the slice it is given, so give it a copy
-			iov = append(iov[:0], chunks...)
-			bufs := iov
+			q.iov = append(q.iov[:0], chunks...)
+			bufs := q.iov
 			_, err = bufs.WriteTo(s.transport)
-			clear(iov)
+			clear(q.iov)
 		} else {
 			for _, c := range chunks {
 				var m int
@@ -711,7 +762,7 @@ func (s *session) writer() {
 			putChunk(c)
 			chunks[i] = nil
 		}
-		spare = chunks[:0]
+		q.spare = chunks[:0]
 
 		q.mu.Lock()
 		if err == nil {

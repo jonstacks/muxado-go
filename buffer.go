@@ -357,3 +357,22 @@ func (b *inboundBuffer) Close() error {
 	b.mu.Unlock()
 	return nil
 }
+
+// tryRead is Read without the wait: with nothing buffered it returns 0, and
+// the error that the buffer was closed with, if any. It ignores the
+// deadline.
+func (b *inboundBuffer) tryRead(p []byte) (n int, ack int, err error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.size == 0 {
+		return 0, 0, b.err
+	}
+	n = b.read(p)
+	b.unacked += n
+	if b.err != nil {
+		b.unacked = 0
+	} else if b.size == 0 || b.unacked >= b.ackThreshold {
+		ack, b.unacked = b.unacked, 0
+	}
+	return n, ack, nil
+}

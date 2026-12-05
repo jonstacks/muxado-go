@@ -31,21 +31,22 @@ type stream struct {
 	windowImpl condWindow
 	bufImpl    inboundBuffer
 
-	id             frame.StreamId // stream id (const)
-	session        sessionPrivate // the parent session (const)
-	buf            buffer         // buffer for data coming in from the remote side
-	window         windowManager  // manages the outbound window
-	writer         sync.Mutex     // only one writer at a time
-	deadlineMu     sync.Mutex     // protects writeDeadline; never held while blocking
-	writeDeadline  time.Time      // deadline for writes
-	closing        atomic.Bool    // Close() has been called: abandon a Write in progress
-	credit         atomic.Uint64  // window credit owed to the remote and not yet in a WNDINC frame
-	finSent        bool           // a FIN has been queued (protected by writer)
-	sqReg          waitReg        // where the window channel waits on the send queue (protected by the session's sq.mu)
-	turn           turnState      // where a Write stands in the send queue's turns (protected by the session's sq.mu)
-	windowSize     uint32         // max window size
-	halfCloseMutex sync.Mutex     // synchornizes access to half-close tracking state
-	closedState    uint8          // used for determining when both in/out streams are closed
+	id             frame.StreamId         // stream id (const)
+	session        sessionPrivate         // the parent session (const)
+	buf            buffer                 // buffer for data coming in from the remote side
+	window         windowManager          // manages the outbound window
+	writer         sync.Mutex             // only one writer at a time
+	deadlineMu     sync.Mutex             // protects writeDeadline; never held while blocking
+	writeDeadline  time.Time              // deadline for writes
+	closing        atomic.Bool            // Close() has been called: abandon a Write in progress
+	credit         atomic.Uint64          // window credit owed to the remote and not yet in a WNDINC frame
+	finSent        bool                   // a FIN has been queued (protected by writer)
+	sqReg          waitReg                // where the window channel waits on the send queue (protected by the session's sq.mu)
+	turn           turnState              // where a Write stands in the send queue's turns (protected by the session's sq.mu)
+	onData         atomic.Pointer[func()] // called by the reader goroutine when data is buffered; see notifyData
+	windowSize     uint32                 // max window size
+	halfCloseMutex sync.Mutex             // synchornizes access to half-close tracking state
+	closedState    uint8                  // used for determining when both in/out streams are closed
 }
 
 // private interface for Streams to call Sessions
@@ -260,21 +261,23 @@ func (s *stream) handleStreamData(f *frame.Data) error {
 	// skip writing for zero-length frames (typically for sending FIN)
 	if f.Length() > 0 {
 		// write the data into the buffer
-		if err := s.buf.ReadFrame(f.Reader(), int(f.Length())); err != nil {
-			switch err {
-			case errBufferFull:
-				s.resetWith(FlowControlError, flowControlViolated)
-			case closeError:
-				// We're trying to emulate net.Conn's Close() behavior where we close our side of the connection,
-				// and if we get any more frames from the other side, we RST it.
-				s.resetWith(StreamClosed, streamClosed)
-			case errBufferClosed:
-				// there was already an error set
-				s.resetWith(StreamClosed, streamClosed)
-			default:
-				// the transport returned some sort of IO error
-				return err
+		switch err := s.buf.ReadFrame(f.Reader(), int(f.Length())); err {
+		case nil:
+			if fn := s.onData.Load(); fn != nil {
+				(*fn)()
 			}
+		case errBufferFull:
+			s.resetWith(FlowControlError, flowControlViolated)
+		case closeError:
+			// We're trying to emulate net.Conn's Close() behavior where we close our side of the connection,
+			// and if we get any more frames from the other side, we RST it.
+			s.resetWith(StreamClosed, streamClosed)
+		case errBufferClosed:
+			// there was already an error set
+			s.resetWith(StreamClosed, streamClosed)
+		default:
+			// the transport returned some sort of IO error
+			return err
 		}
 	}
 	if f.Fin() {
@@ -375,6 +378,24 @@ func (s *stream) wait(sess *session, w *waiter, queued bool) error {
 		return err
 	}
 	return w.wait(sess, kick, s.getWriteDeadline())
+}
+
+// notifyData has fn called whenever data has been buffered for the stream to
+// be read. It is called on the session's reader goroutine, so it must not
+// block. It is for a reader that reads with tryRead when told to, rather
+// than waiting in Read.
+func (s *stream) notifyData(fn func()) {
+	s.onData.Store(&fn)
+}
+
+// tryRead reads what is buffered, as Read does, but returns 0 rather than
+// wait when nothing is.
+func (s *stream) tryRead(buf []byte) (int, error) {
+	n, ack, err := s.bufImpl.tryRead(buf)
+	if ack > 0 {
+		s.sendWindowUpdate(uint32(ack))
+	}
+	return n, err
 }
 
 // sendWindowUpdate tells the remote that it may send inc more bytes.

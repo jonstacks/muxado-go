@@ -11,6 +11,8 @@ package muxado
 //	                write is a syscall and usually its own TCP segment)
 //	wire-B/op       bytes written to the underlying transport, including
 //	                TLS record overhead for the tls transports
+//	reads/op        number of Read calls the sessions make on the transport
+//	                they were given (for tls, on the TLS connection)
 //
 // Both are summed over the two endpoints of the session.
 //
@@ -40,16 +42,19 @@ import (
 type wireStats struct {
 	writes atomic.Int64
 	bytes  atomic.Int64
+	reads  atomic.Int64
 }
 
 func (w *wireStats) reset() {
 	w.writes.Store(0)
 	w.bytes.Store(0)
+	w.reads.Store(0)
 }
 
 func (w *wireStats) report(b *testing.B) {
 	b.ReportMetric(float64(w.writes.Load())/float64(b.N), "wire-writes/op")
 	b.ReportMetric(float64(w.bytes.Load())/float64(b.N), "wire-B/op")
+	b.ReportMetric(float64(w.reads.Load())/float64(b.N), "reads/op")
 }
 
 // countingConn wraps a net.Conn and counts writes. It sits underneath TLS so
@@ -63,6 +68,17 @@ func (c *countingConn) Write(p []byte) (int, error) {
 	c.stats.writes.Add(1)
 	c.stats.bytes.Add(int64(len(p)))
 	return c.Conn.Write(p)
+}
+
+// readCountingConn counts the reads that a session makes on its transport.
+type readCountingConn struct {
+	net.Conn
+	stats *wireStats
+}
+
+func (c *readCountingConn) Read(p []byte) (int, error) {
+	c.stats.reads.Add(1)
+	return c.Conn.Read(p)
 }
 
 type benchTransport struct {
@@ -153,6 +169,7 @@ func benchTLS(tb testing.TB) (net.Conn, net.Conn, *wireStats) {
 // benchPair returns a connected client and server session.
 func benchPair(tb testing.TB, tr benchTransport) (client, server Session, stats *wireStats) {
 	c, s, stats := tr.dial(tb)
+	c, s = &readCountingConn{c, stats}, &readCountingConn{s, stats}
 	client, server = Client(c, nil), Server(s, nil)
 	tb.Cleanup(func() {
 		client.Close()

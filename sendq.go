@@ -61,6 +61,7 @@ type sendQueue struct {
 
 	committed uint64 // bytes ever queued
 	flushed   uint64 // bytes ever written to the transport
+	goAwaySeq uint64 // sequence number of the last GOAWAY frame queued
 
 	// frData is the DATA frame that a Write is queueing. It is only used
 	// with mu held, and never refers to the caller's buffer once it is
@@ -271,6 +272,14 @@ func (s *session) commitControl(f frame.Frame) (uint64, error) {
 		q.mu.Unlock()
 		return 0, sessionClosed
 	}
+	goAway := f.Type() == frame.TypeGoAway
+	if goAway && q.goAwaySeq > q.flushed {
+		// A GoAway that gave up on its deadline left its GOAWAY queued, and
+		// it will still be sent: wait for that one rather than send two.
+		seq := q.goAwaySeq
+		q.mu.Unlock()
+		return seq, nil
+	}
 	if f.Type() != frame.TypeWndInc {
 		if err := q.chargeControlLocked(frameHeaderSize + int(f.Length())); err != nil {
 			q.mu.Unlock()
@@ -279,6 +288,9 @@ func (s *session) commitControl(f frame.Frame) (uint64, error) {
 		}
 	}
 	seq, err := s.queueLocked(f)
+	if goAway {
+		q.goAwaySeq = seq
+	}
 	q.mu.Unlock()
 	return seq, s.queued(err)
 }

@@ -651,3 +651,58 @@ func TestManyShortStreamsDoNotTripControlBacklog(t *testing.T) {
 	}
 	_ = st.Close()
 }
+
+// frameTypes parses the frames in b and returns the type of each.
+func frameTypes(t *testing.T, b []byte) (types []frame.Type) {
+	t.Helper()
+	fr := frame.NewFramer(bytes.NewReader(b), io.Discard)
+	for {
+		f, err := fr.ReadFrame()
+		if err == io.EOF {
+			return types
+		}
+		if err != nil {
+			t.Fatalf("parsing what was written: %v", err)
+		}
+		types = append(types, f.Type())
+	}
+}
+
+// A GoAway that times out leaves its GOAWAY queued, to be sent. Calling
+// GoAway again while it is still queued waits for it rather than sending a
+// second one.
+func TestGoAwayRetryAfterTimeoutSendsOneFrame(t *testing.T) {
+	t.Parallel()
+	trans := newRecordingTransport()
+	sess := Client(trans, nil).(*session)
+	defer sess.Close()
+
+	trans.hold()
+	for i := 0; i < 2; i++ {
+		err := sess.GoAway(NoError, nil, time.Now().Add(20*time.Millisecond))
+		if !errors.Is(err, writeTimeout) {
+			t.Fatalf("GoAway %d returned %v, want a write timeout", i, err)
+		}
+	}
+	trans.release()
+	waitForQueue(t, sess, func(q *sendQueue) bool { return q.flushed == q.committed })
+
+	var all []byte
+	for _, w := range trans.recorded() {
+		all = append(all, w...)
+	}
+	var n int
+	for _, typ := range frameTypes(t, all) {
+		if typ == frame.TypeGoAway {
+			n++
+		}
+	}
+	if n != 1 {
+		t.Fatalf("%d GOAWAY frames sent, want 1", n)
+	}
+
+	// once it has been sent, another GoAway sends another
+	if err := sess.GoAway(NoError, nil, time.Now().Add(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+}

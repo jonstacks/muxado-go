@@ -168,6 +168,10 @@ func (s *session) Close() error {
 	return s.die(sessionClosed)
 }
 
+// GoAway sends a GOAWAY frame and waits until it has been written to the
+// transport, or dl passes. If dl passes first, the frame is still sent. If a
+// GOAWAY from an earlier call is still waiting to be written, GoAway waits for
+// that one instead of sending another, and errCode and debug are not sent.
 func (s *session) GoAway(errCode ErrorCode, debug []byte, dl time.Time) (err error) {
 	// mark that we've told the client to go away
 	s.local.goneAway.Store(1)

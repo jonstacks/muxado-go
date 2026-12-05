@@ -174,9 +174,14 @@ func benchTLS(tb testing.TB) (net.Conn, net.Conn, *wireStats) {
 //	go test -run '^$' -bench Echo . -asyncwrite
 var asyncWriteFlag = flag.Bool("asyncwrite", false, "benchmark sessions with Config.AsyncWrite")
 
+// onDemandWriterFlag does the same for Config.OnDemandWriter:
+//
+//	go test -run '^$' -bench 'Echo|Footprint' . -ondemandwriter
+var onDemandWriterFlag = flag.Bool("ondemandwriter", false, "benchmark sessions with Config.OnDemandWriter")
+
 // benchConfig is the Config that benchmark sessions use.
 func benchConfig() *Config {
-	return &Config{AsyncWrite: *asyncWriteFlag}
+	return &Config{AsyncWrite: *asyncWriteFlag, OnDemandWriter: *onDemandWriterFlag}
 }
 
 // benchPair returns a connected client and server session.
@@ -541,9 +546,10 @@ func BenchmarkFootprint(b *testing.B) {
 
 				var keep []any
 				var closers []io.Closer
+				config := benchConfig() // shared, so not counted per session
 				for range sessions {
 					cc, sc := net.Pipe()
-					client, server := Client(cc, nil), Server(sc, nil)
+					client, server := Client(cc, config), Server(sc, config)
 					closers = append(closers, client, server)
 					keep = append(keep, client, server)
 

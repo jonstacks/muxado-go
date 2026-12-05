@@ -3,7 +3,9 @@
 // server.
 //
 // The working tree's side uses the default synchronous Write unless the
-// environment sets MUXADO_INTEROP_ASYNC=1, which gives it Config.AsyncWrite.
+// environment sets MUXADO_INTEROP_ASYNC=1, which gives it Config.AsyncWrite,
+// and the default long-lived writer goroutine unless it sets
+// MUXADO_INTEROP_ONDEMAND=1, which gives it Config.OnDemandWriter.
 //
 // The earlier version ("old") is exported from git by run.sh into ./old under
 // another module path, so that both can be linked into one test binary. Each
@@ -123,13 +125,21 @@ var oldImpl = impl{
 // the suite covers both write modes: MUXADO_INTEROP_ASYNC=1 ./run.sh
 var asyncWrite = os.Getenv("MUXADO_INTEROP_ASYNC") == "1"
 
+// onDemandWriter does the same for Config.OnDemandWriter:
+// MUXADO_INTEROP_ONDEMAND=1 ./run.sh
+var onDemandWriter = os.Getenv("MUXADO_INTEROP_ONDEMAND") == "1"
+
+func curConfig(w, b uint32) *cur.Config {
+	return &cur.Config{MaxWindowSize: w, AcceptBacklog: b, AsyncWrite: asyncWrite, OnDemandWriter: onDemandWriter}
+}
+
 var curImpl = impl{
-	map[bool]string{false: "new", true: "new-async"}[asyncWrite],
+	"new" + map[bool]string{true: "-async"}[asyncWrite] + map[bool]string{true: "-ondemand"}[onDemandWriter],
 	func(c io.ReadWriteCloser, w, b uint32) Sess {
-		return curSess{cur.Client(c, &cur.Config{MaxWindowSize: w, AcceptBacklog: b, AsyncWrite: asyncWrite})}
+		return curSess{cur.Client(c, curConfig(w, b))}
 	},
 	func(c io.ReadWriteCloser, w, b uint32) Sess {
-		return curSess{cur.Server(c, &cur.Config{MaxWindowSize: w, AcceptBacklog: b, AsyncWrite: asyncWrite})}
+		return curSess{cur.Server(c, curConfig(w, b))}
 	},
 }
 

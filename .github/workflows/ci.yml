@@ -26,3 +26,6 @@ jobs:
       - name: Interop, async writes
         # the same, with the working tree's side using Config.AsyncWrite
         run: MUXADO_INTEROP_ASYNC=1 ./interop/run.sh
+      - name: Interop, on-demand writer
+        # the same, with the working tree's side using Config.OnDemandWriter
+        run: MUXADO_INTEROP_ONDEMAND=1 ./interop/run.sh

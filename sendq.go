@@ -448,8 +448,9 @@ func (s *session) queueCreditLocked() error {
 	return err
 }
 
-// sendData queues buf, and a FIN if fin, as DATA frames for st, and waits
-// until they have been written to the transport. It returns how many bytes
+// sendData queues buf, and a FIN if fin, as DATA frames for st, and, unless
+// the session's Config.AsyncWrite is set, waits until they have been written
+// to the transport. It returns how many bytes
 // of buf were queued: those will be sent, even if it returns an error. The
 // rest of buf was never copied and will not be. The caller holds st.writer.
 //
@@ -583,10 +584,11 @@ func (s *session) sendData(st *stream, buf []byte, fin bool) (n int, err error) 
 		}
 	}
 
-	if n == 0 {
+	if n == 0 || s.config.AsyncWrite {
 		// A bare FIN does not wait to be written: Close must not wait on the
-		// transport.
-		return 0, nil
+		// transport. With AsyncWrite, neither does a Write: it returns once
+		// its bytes are queued, like a write to a socket.
+		return n, nil
 	}
 	// Write does not return until its bytes have been written to the
 	// transport. On a timeout here, all n bytes are queued and will be

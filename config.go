@@ -25,6 +25,44 @@ type Config struct {
 	// reader goroutine; the writer is the session's send queue.
 	NewFramer func(io.Reader, io.Writer) frame.Framer
 
+	// AsyncWrite makes a stream's Write return as soon as the session has
+	// taken its bytes for sending, as a write to a socket does, rather than
+	// once they have been written to the transport. Default false.
+	//
+	// The session copies what a Write is given into its send buffer, which
+	// holds about 64KB (and one more frame of a Write that waited for room)
+	// besides what is being written to the transport at that moment. With
+	// AsyncWrite set, Write still waits for room in that buffer and for the
+	// remote's flow-control window, but not for the transport:
+	//
+	//   - A small Write to a transport that has stopped taking writes
+	//     succeeds, until the send buffer is full. Only a Write that then
+	//     has to wait for room times out (or fails when the stream or
+	//     session is closed).
+	//   - The write deadline applies to waiting for room and for window.
+	//     On a timeout, Write returns n and a WriteTimeout error: p[:n] was
+	//     taken and will be sent, and p[n:] was not, so writing p[n:] again
+	//     sends the data exactly once. The same holds without AsyncWrite.
+	//   - n, and a nil error, mean that the bytes were taken for sending,
+	//     not that they reached the transport. Bytes taken are sent in order
+	//     and once, unless the session dies first, in which case they may be
+	//     lost. A Write that returned nil gives no other notice of that:
+	//     Session.Wait reports why the session died.
+	//   - Session.Close writes what has been taken only within the time that
+	//     it allows for its GOAWAY frame to be written (250ms), and then
+	//     closes the transport. If the remote is not reading, what is still
+	//     buffered is lost.
+	//   - Stream Close and CloseWrite behave the same in either mode: they
+	//     queue a FIN after the stream's data and return without waiting for
+	//     it to be written.
+	//
+	// Without AsyncWrite, Write returns once its bytes have been written to
+	// the transport, so a Write to a transport that has stopped taking writes
+	// times out at its deadline however small it is.
+	//
+	// Both ends of a session may use either mode; the wire is the same.
+	AsyncWrite bool
+
 	// allow safe concurrent initialization
 	initOnce sync.Once
 

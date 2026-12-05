@@ -2,6 +2,9 @@
 // muxado work together, whichever of them is the client and whichever the
 // server.
 //
+// The working tree's side uses the default synchronous Write unless the
+// environment sets MUXADO_INTEROP_ASYNC=1, which gives it Config.AsyncWrite.
+//
 // The earlier version ("old") is exported from git by run.sh into ./old under
 // another module path, so that both can be linked into one test binary. Each
 // test runs for all four pairings: old client with new server, new client
@@ -16,6 +19,7 @@ import (
 	"io"
 	"math/rand"
 	"net"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -115,13 +119,17 @@ var oldImpl = impl{
 	},
 }
 
+// asyncWrite runs the working tree's side with Config.AsyncWrite set, so that
+// the suite covers both write modes: MUXADO_INTEROP_ASYNC=1 ./run.sh
+var asyncWrite = os.Getenv("MUXADO_INTEROP_ASYNC") == "1"
+
 var curImpl = impl{
-	"new",
+	map[bool]string{false: "new", true: "new-async"}[asyncWrite],
 	func(c io.ReadWriteCloser, w, b uint32) Sess {
-		return curSess{cur.Client(c, &cur.Config{MaxWindowSize: w, AcceptBacklog: b})}
+		return curSess{cur.Client(c, &cur.Config{MaxWindowSize: w, AcceptBacklog: b, AsyncWrite: asyncWrite})}
 	},
 	func(c io.ReadWriteCloser, w, b uint32) Sess {
-		return curSess{cur.Server(c, &cur.Config{MaxWindowSize: w, AcceptBacklog: b})}
+		return curSess{cur.Server(c, &cur.Config{MaxWindowSize: w, AcceptBacklog: b, AsyncWrite: asyncWrite})}
 	},
 }
 

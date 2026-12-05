@@ -23,3 +23,6 @@ jobs:
         # it. run.sh tests old and new versions against each other with the
         # race detector.
         run: ./interop/run.sh
+      - name: Interop, async writes
+        # the same, with the working tree's side using Config.AsyncWrite
+        run: MUXADO_INTEROP_ASYNC=1 ./interop/run.sh

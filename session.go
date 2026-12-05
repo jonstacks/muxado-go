@@ -44,6 +44,7 @@ type session struct {
 
 	config    *Config            // session configuration
 	transport io.ReadWriteCloser // multiplexing over this transport stream
+	rd        lazyReader         // what the framer reads the transport through
 	framer    frame.Framer       // framer
 	sq        sendQueue          // frames accepted for sending and not yet written
 	streams   *streamMap         // all active streams
@@ -87,7 +88,10 @@ func newSession(transport io.ReadWriteCloser, config *Config, isClient bool) Ses
 	// frames are serialized into the send queue, and the writer goroutine
 	// writes them from there to the transport
 	sess.sq.init()
-	sess.framer = config.NewFramer(transport, &sess.sq)
+	// frames are read from the transport through a buffer that exists only
+	// while it holds bytes
+	sess.rd.src = transport
+	sess.framer = config.NewFramer(&sess.rd, &sess.sq)
 	sess.remoteDebug.Store(remoteDebug{})
 	if isClient {
 		sess.isLocal = sess.isClient
@@ -333,6 +337,8 @@ func (s *session) die(err error) error {
 // reader() reads frames from the underlying transport and handles passes them to handleFrame
 func (s *session) reader() {
 	defer s.recoverPanic("reader()")
+	// nothing reads the transport after this goroutine
+	defer s.rd.release()
 	for {
 		f, err := s.framer.ReadFrame()
 		if err != nil {

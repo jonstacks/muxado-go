@@ -19,6 +19,10 @@ type Config struct {
 	// Maximum number of inbound streams to queue for Accept(). Default 128.
 	AcceptBacklog uint32
 	// Function creating the Session's framer. Deafult frame.NewFramer()
+	//
+	// It is not given the transport itself. The reader reads the transport
+	// through the session's read buffer and is only used by the session's
+	// reader goroutine; the writer is the session's send queue.
 	NewFramer func(io.Reader, io.Writer) frame.Framer
 
 	// allow safe concurrent initialization

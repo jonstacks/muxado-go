@@ -42,6 +42,7 @@ type stream struct {
 	credit         atomic.Uint64  // window credit owed to the remote and not yet in a WNDINC frame
 	finSent        bool           // a FIN has been queued (protected by writer)
 	sqReg          waitReg        // where the window channel waits on the send queue (protected by the session's sq.mu)
+	turn           turnState      // where a Write stands in the send queue's turns (protected by the session's sq.mu)
 	windowSize     uint32         // max window size
 	halfCloseMutex sync.Mutex     // synchornizes access to half-close tracking state
 	closedState    uint8          // used for determining when both in/out streams are closed

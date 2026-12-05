@@ -20,8 +20,16 @@ const (
 
 	// maxDataFrame is the most payload put in one DATA frame. Receivers
 	// accept frames of any size; this bounds how much one stream adds to
-	// the queue at a time, and how long the queue is locked to copy it.
+	// the queue at a time, and how long the queue is locked to copy it. It
+	// is also the quantum that Writes waiting for room take turns in: one
+	// frame per turn.
 	maxDataFrame = 32 << 10
+
+	// smallWrite is the most that a Write may have left to send and still
+	// take its turn ahead of larger Writes that are waiting for room. An
+	// interactive stream then waits only for what is already queued, not
+	// for a turn of every bulk stream on the session.
+	smallWrite = 1 << 10
 
 	// frameHeaderSize is the size of every frame's header.
 	frameHeaderSize = 8
@@ -78,20 +86,28 @@ type sendQueue struct {
 	// used with mu held.
 	wndInc frame.WndInc
 
-	// Channels to signal when the writer next takes what is queued (and so
-	// makes room), and when it has next written what it took. Each is a
-	// waiter's own channel, with a buffer of one, so that waiting does not
-	// allocate.
+	// turns are the streams whose Writes wait for a turn to queue a DATA
+	// frame, because the queue was full or others were already waiting:
+	// small writes first, then the rest, each in the order that they began
+	// to wait. A Write that gets a turn queues one frame and passes the turn
+	// on; if it has more to send, it waits again at the back. A stream's
+	// turn field says whether it is listed, so a stream is listed at most
+	// once however often it is woken while it waits.
+	turns   []*stream
+	nsmall  int  // how many of turns, at the front, are small writes
+	turnOut bool // a turn has been given and not yet used or passed on
+
+	// Channels to signal when the writer has next written what it took.
+	// Each is a waiter's own channel, with a buffer of one, so that waiting
+	// does not allocate.
 	//
-	// A waiter can be woken by other things than these signals (a stream's
-	// channel is also signalled on every WNDINC), so each list has a
+	// A waiter can be woken by other things than this signal (a stream's
+	// channel is also signalled on every WNDINC), so the list has a
 	// generation, which advances each time the list is signalled. A waiter
 	// records the generation that it last added its channel in, and does not
-	// add it again in the same one: a list holds at most one entry per
+	// add it again in the same one: the list holds at most one entry per
 	// waiter, however often a peer wakes it.
-	roomWaiters  []chan struct{}
 	flushWaiters []chan struct{}
-	roomGen      uint64
 	flushGen     uint64
 
 	wake chan struct{} // tells the writer that there is something to write
@@ -100,13 +116,87 @@ type sendQueue struct {
 func (q *sendQueue) init() {
 	q.wake = make(chan struct{}, 1)
 	// a waiter's zero value must not match a generation
-	q.roomGen, q.flushGen = 1, 1
+	q.flushGen = 1
 }
 
-// waitReg records the generations of the send queue's waiter lists that a
-// waiter last added its channel in. It is protected by the queue's mu.
+// waitReg records the generation of the send queue's flush waiter list that
+// a waiter last added its channel in. It is protected by the queue's mu.
 type waitReg struct {
-	room, flush uint64
+	flush uint64
+}
+
+// turnState is where a stream's Write stands in the send queue's turns. It
+// is protected by the queue's mu.
+type turnState uint8
+
+const (
+	turnNone    turnState = iota // not waiting for a turn
+	turnWaiting                  // listed in the queue's turns
+	turnGranted                  // given the turn: may queue one frame, however full the queue is
+)
+
+// joinTurnsLocked lists st to wait for a turn: behind the other small writes
+// if small, and otherwise at the back. The caller must have made st's window
+// channel (with kick), on which it is told that it has the turn.
+func (q *sendQueue) joinTurnsLocked(st *stream, small bool) {
+	st.turn = turnWaiting
+	q.turns = append(q.turns, st)
+	if small {
+		copy(q.turns[q.nsmall+1:], q.turns[q.nsmall:])
+		q.turns[q.nsmall] = st
+		q.nsmall++
+	}
+}
+
+func (q *sendQueue) removeTurnLocked(i int) {
+	copy(q.turns[i:], q.turns[i+1:])
+	q.turns[len(q.turns)-1] = nil
+	q.turns = q.turns[:len(q.turns)-1]
+	if i < q.nsmall {
+		q.nsmall--
+	}
+	if len(q.turns) == 0 && cap(q.turns) > maxRetainedWaiters {
+		q.turns = nil
+	}
+}
+
+// grantLocked gives the turn to the stream that is first in line, if there
+// is room for a frame and the turn is not already out. One turn at a time is
+// out, so the queue goes past sendBufferSize by at most one frame of a Write
+// that waited.
+func (q *sendQueue) grantLocked() {
+	if q.turnOut || q.queued >= sendBufferSize || len(q.turns) == 0 {
+		return
+	}
+	st := q.turns[0]
+	q.removeTurnLocked(0)
+	st.turn = turnGranted
+	q.turnOut = true
+	st.windowImpl.poke()
+}
+
+// usedTurnLocked records that st, which had the turn, has queued its frame.
+func (q *sendQueue) usedTurnLocked(st *stream) {
+	st.turn = turnNone
+	q.turnOut = false
+}
+
+// leaveTurnsLocked takes st out of the turns, or passes on the turn if st
+// had been given it.
+func (q *sendQueue) leaveTurnsLocked(st *stream) {
+	switch st.turn {
+	case turnWaiting:
+		for i, w := range q.turns {
+			if w == st {
+				q.removeTurnLocked(i)
+				break
+			}
+		}
+	case turnGranted:
+		q.turnOut = false
+	}
+	st.turn = turnNone
+	q.grantLocked()
 }
 
 // addWaiter adds ch to ws unless the waiter that reg belongs to has already
@@ -377,7 +467,18 @@ func (s *session) sendData(st *stream, buf []byte, fin bool) (n int, err error) 
 	}
 
 	var w waiter
-	defer w.release()
+	// inTurns is whether st is waiting for a turn or has been given one. Only
+	// this goroutine lists st or takes it off, so it can know that without
+	// the lock.
+	inTurns := false
+	defer func() {
+		if inTurns {
+			q.mu.Lock()
+			q.leaveTurnsLocked(st)
+			q.mu.Unlock()
+		}
+		w.release()
+	}()
 	var seq uint64
 	remaining := len(buf)
 	for remaining > 0 || fin {
@@ -400,10 +501,29 @@ func (s *session) sendData(st *stream, buf []byte, fin bool) (n int, err error) 
 				q.mu.Unlock()
 				return n, closeError
 			}
-			if q.queued >= sendBufferSize {
-				kick, _ := st.windowImpl.kick()
-				q.roomWaiters = addWaiter(q.roomWaiters, q.roomGen, &st.sqReg.room, kick)
+			// Wait for a turn if the queue is full or others are already
+			// waiting for one. A small write only waits behind other small
+			// writes.
+			small := remaining <= smallWrite
+			ahead := len(q.turns)
+			if small {
+				ahead = q.nsmall
+			}
+			if st.turn != turnGranted && (inTurns || q.queued >= sendBufferSize || ahead > 0) {
+				if !inTurns {
+					// make the channel that grantLocked signals before
+					// anything can signal it
+					_, _ = st.windowImpl.kick()
+					q.joinTurnsLocked(st, small)
+					inTurns = true
+					// Whenever there is room and someone waits, the turn
+					// is out already, so this does nothing; it only makes
+					// sure that no one waits for a turn that nobody gives.
+					q.grantLocked()
+				}
 				q.mu.Unlock()
+				// Woken for anything else, such as a WNDINC, st stays
+				// where it is in line.
 				if err := st.wait(s, &w, false); err != nil {
 					return n, err
 				}
@@ -418,12 +538,22 @@ func (s *session) sendData(st *stream, buf []byte, fin bool) (n int, err error) 
 			return n, err
 		}
 		if want > 0 && got == 0 {
-			// out of window: wait for the remote to grant more
+			// Out of window: pass the turn on, if st has it, and wait for
+			// the remote to grant more holding nothing, so as not to hold
+			// up the other streams.
+			if inTurns {
+				q.leaveTurnsLocked(st)
+				inTurns = false
+			}
 			q.mu.Unlock()
 			if err := st.wait(s, &w, false); err != nil {
 				return n, err
 			}
 			continue
+		}
+		if inTurns {
+			q.usedTurnLocked(st)
+			inTurns = false
 		}
 
 		finFlag := fin && got == remaining
@@ -437,6 +567,7 @@ func (s *session) sendData(st *stream, buf []byte, fin bool) (n int, err error) 
 			}
 		}
 		q.frData = frame.Data{} // drop the reference to the caller's buffer
+		q.grantLocked()
 		q.mu.Unlock()
 		if err := s.queued(err); err != nil {
 			return n, err
@@ -540,7 +671,7 @@ func (s *session) writer() {
 		}
 		chunks, n := q.chunks, q.queued
 		q.chunks, q.queued, q.control = spare, 0, 0
-		q.roomWaiters = signal(q.roomWaiters, &q.roomGen)
+		q.grantLocked()
 		q.mu.Unlock()
 
 		if n == 0 {

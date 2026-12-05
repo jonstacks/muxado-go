@@ -492,8 +492,9 @@ func TestFlushWaitersDoNotGrowOnWakeups(t *testing.T) {
 	}
 }
 
-// The same for a Write waiting for room in the send queue.
-func TestRoomWaitersDoNotGrowOnWakeups(t *testing.T) {
+// The same for a Write waiting for a turn to queue a frame: it is listed
+// once however often it is woken.
+func TestTurnsDoNotGrowOnWakeups(t *testing.T) {
 	t.Parallel()
 	r, w := io.Pipe()
 	trans := &readOnlyTransport{r: r, closed: make(chan struct{})}
@@ -511,23 +512,33 @@ func TestRoomWaitersDoNotGrowOnWakeups(t *testing.T) {
 	// a fills the send queue. Once the writer is stuck in its first
 	// transport write, nothing takes from the queue, so a full queue stays
 	// full. The writer took a little over sendBufferSize at most, so a
-	// queues enough that the rest still fills it. b then waits for room.
-	bch, _ := b.(*stream).windowImpl.kick()
+	// queues enough that the rest still fills it. b then waits for a turn.
 	go func() { _, _ = a.Write(make([]byte, 3*sendBufferSize)) }()
 	<-writing.writing
 	waitForQueue(t, sess, func(q *sendQueue) bool { return q.queued >= sendBufferSize })
+	bst := b.(*stream)
 	go func() { _, _ = b.Write([]byte("x")) }()
-	waitForQueue(t, sess, func(q *sendQueue) bool { return countWaiter(q.roomWaiters, bch) > 0 })
+	waitForQueue(t, sess, func(q *sendQueue) bool { return countTurns(q, bst) > 0 })
 
 	sendWndIncs(t, w, b.Id(), 20000)
 
 	q := &sess.(*session).sq
 	q.mu.Lock()
-	n := countWaiter(q.roomWaiters, bch)
+	n := countTurns(q, bst)
 	q.mu.Unlock()
 	if n != 1 {
-		t.Fatalf("%d room waiters for one waiting Write", n)
+		t.Fatalf("%d turns waited for by one Write", n)
 	}
+}
+
+// countTurns returns how many times st is in q's turns. q.mu must be held.
+func countTurns(q *sendQueue, st *stream) (n int) {
+	for _, s := range q.turns {
+		if s == st {
+			n++
+		}
+	}
+	return n
 }
 
 // Signalling a waiter list empties it, and does not keep a large array

@@ -73,6 +73,42 @@ func TestInboundBufferNoAckAfterFin(t *testing.T) {
 	}
 }
 
+// Bytes that have been read but not yet credited to the remote are still
+// part of the window that it has used: it may not send them again until it
+// has been told that it can.
+func TestInboundBufferEnforcesAnnouncedCredit(t *testing.T) {
+	t.Parallel()
+	var b inboundBuffer
+	b.Init(1000)
+	if err := b.ReadFrame(bytes.NewReader(make([]byte, 1000)), 1000); err != nil {
+		t.Fatal(err)
+	}
+	if n, ack, err := b.Read(make([]byte, 100)); n != 100 || ack != 0 || err != nil {
+		t.Fatalf("Read = %d, ack %d, %v; want 100, ack 0", n, ack, err)
+	}
+	// 100 bytes were read, but the remote has not been told: it has no room
+	rd := bytes.NewReader(make([]byte, 100))
+	if err := b.ReadFrame(rd, 100); err != errBufferFull {
+		t.Fatalf("ReadFrame of unannounced credit = %v, want errBufferFull", err)
+	}
+	if rd.Len() != 0 {
+		t.Fatalf("%d bytes of the refused frame were left on the transport", rd.Len())
+	}
+
+	// once credit has been handed over, the remote may use exactly that
+	var b2 inboundBuffer
+	b2.Init(1000)
+	if err := b2.ReadFrame(bytes.NewReader(make([]byte, 1000)), 1000); err != nil {
+		t.Fatal(err)
+	}
+	if n, ack, err := b2.Read(make([]byte, 1000)); n != 1000 || ack != 1000 || err != nil {
+		t.Fatalf("draining Read = %d, ack %d, %v; want 1000, ack 1000", n, ack, err)
+	}
+	if err := b2.ReadFrame(bytes.NewReader(make([]byte, 1000)), 1000); err != nil {
+		t.Fatalf("ReadFrame of announced credit: %v", err)
+	}
+}
+
 // However reads and arrivals interleave, the remote must be credited with
 // exactly what was consumed, nothing may be held back once the buffer is
 // drained, and the amount held back must stay below the threshold.
@@ -84,7 +120,8 @@ func TestInboundBufferAckInvariants(t *testing.T) {
 		b.Init(window)
 		var consumed, acked int
 		for i := 0; i < 5000; i++ {
-			if space := window - b.Len(); space > 0 && (b.Len() == 0 || rng.Intn(2) == 0) {
+			// the remote sends no more than it has been credited with
+			if space := window - b.Len() - b.unacked; space > 0 && (b.Len() == 0 || rng.Intn(2) == 0) {
 				n := 1 + rng.Intn(space)
 				if err := b.ReadFrame(bytes.NewReader(make([]byte, n)), n); err != nil {
 					t.Fatal(err)
@@ -242,6 +279,91 @@ func TestMismatchedWindowsMakeProgress(t *testing.T) {
 					}
 				})
 			}
+		}
+	}
+}
+
+// The remote may only send what it has been credited with. Credit is
+// announced lazily, so bytes that the application has read but that have
+// not been announced yet are not the remote's to use, and a remote that uses
+// them anyway is reset with a flow control error.
+func TestWindowIsEnforcedAgainstAnnouncedCredit(t *testing.T) {
+	t.Parallel()
+	const window = 1024
+	c, s := net.Pipe()
+	server := Server(s, &Config{MaxWindowSize: window})
+	defer server.Close()
+	defer c.Close()
+
+	// the remote is a raw framer, so that it can misbehave
+	fr := frame.NewFramer(c, c)
+	frames := make(chan frame.Frame, 64)
+	go func() {
+		defer close(frames)
+		for {
+			f, err := fr.ReadFrame()
+			if err != nil {
+				return
+			}
+			// the frame is reused by the next ReadFrame: keep what matters
+			switch f := f.(type) {
+			case *frame.WndInc:
+				var w frame.WndInc
+				_ = w.Pack(f.StreamId(), f.WindowIncrement())
+				frames <- &w
+			case *frame.Rst:
+				var r frame.Rst
+				_ = r.Pack(f.StreamId(), f.ErrorCode())
+				frames <- &r
+			}
+		}
+	}()
+	send := func(n int, syn bool) {
+		t.Helper()
+		var d frame.Data
+		if err := d.Pack(1, make([]byte, n), false, syn); err != nil {
+			t.Fatal(err)
+		}
+		if err := fr.WriteFrame(&d); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	send(window, true) // use the whole window
+	str, err := server.AcceptStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The application consumes less than a quarter of the window and does
+	// not drain the buffer, so no credit is due yet.
+	const consumed = 100
+	if _, err := io.ReadFull(str, make([]byte, consumed)); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case f := <-frames:
+		t.Fatalf("got %v before any credit was due", f)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	// send what was consumed, which the remote has not been credited with
+	send(consumed, false)
+	timeout := time.After(5 * time.Second)
+	for {
+		select {
+		case f, ok := <-frames:
+			if !ok {
+				t.Fatal("session ended without resetting the stream")
+			}
+			if rst, ok := f.(*frame.Rst); ok {
+				if rst.StreamId() != 1 || ErrorCode(rst.ErrorCode()) != FlowControlError {
+					t.Fatalf("got RST of stream %d with %d, want stream 1 with a flow control error", rst.StreamId(), rst.ErrorCode())
+				}
+				return
+			}
+			t.Fatalf("got %v, want a RST", f)
+		case <-timeout:
+			t.Fatalf("remote sent %d bytes beyond its announced credit and was not reset", consumed)
 		}
 	}
 }

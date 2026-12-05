@@ -82,7 +82,10 @@ func (b *inboundBuffer) ReadFrame(rd io.Reader, n int) (err error) {
 		return err
 	}
 
-	if b.size+n > b.maxSize {
+	// The remote may send only what it has been credited with. Bytes that
+	// the application has read but that the remote has not been credited
+	// with yet (unacked) are still part of the window that it has used up.
+	if b.size+b.unacked+n > b.maxSize {
 		// The remote is sending more than the window it was given. Refuse
 		// the frame before buffering any of it: its size is whatever the
 		// remote chose, up to 16MB, and not ours to pay for. It still has to

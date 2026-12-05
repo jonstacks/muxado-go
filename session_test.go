@@ -177,53 +177,56 @@ func TestNetListener(t *testing.T) {
 // if any further data is received from the remote side, then RST is sent
 func TestWriteAfterClose(t *testing.T) {
 	t.Parallel()
-	local, remote := newFakeConnPair()
-	sLocal := Server(local, &Config{NewFramer: debugFramer("SERVER")})
-	sRemote := Client(remote, &Config{NewFramer: debugFramer("CLIENT")})
+	forEachWriteMode(t, func(t *testing.T, config func(uint32) *Config) {
+		t.Parallel()
+		local, remote := newFakeConnPair()
+		sLocal := Server(local, withFramer(config(0), debugFramer("SERVER")))
+		sRemote := Client(remote, withFramer(config(0), debugFramer("CLIENT")))
 
-	closed := make(chan int)
-	go func() {
-		stream, err := sRemote.Open()
+		closed := make(chan int)
+		go func() {
+			stream, err := sRemote.Open()
+			if err != nil {
+				t.Errorf("Failed to open stream: %v", err)
+				return
+			}
+			stream.Write([]byte("hello local"))
+			defer sRemote.Close()
+
+			<-closed
+			// this write should succeed
+			if _, err = stream.Write([]byte("test!")); err != nil {
+				t.Errorf("Failed to write test data: %v", err)
+				return
+			}
+
+			// give the remote end some time to send us an RST
+			time.Sleep(200 * time.Millisecond)
+
+			// this write should fail
+			if _, err = stream.Write([]byte("test!")); err == nil {
+				fmt.Println("WROTE FRAME WITHOUT ERROR")
+				t.Errorf("expected error, but not did not receive one")
+				return
+			}
+		}()
+
+		stream, err := sLocal.Accept()
 		if err != nil {
-			t.Errorf("Failed to open stream: %v", err)
-			return
-		}
-		stream.Write([]byte("hello local"))
-		defer sRemote.Close()
-
-		<-closed
-		// this write should succeed
-		if _, err = stream.Write([]byte("test!")); err != nil {
-			t.Errorf("Failed to write test data: %v", err)
-			return
+			t.Fatalf("Failed to accept stream!")
 		}
 
-		// give the remote end some time to send us an RST
-		time.Sleep(200 * time.Millisecond)
+		// tell the other side that we closed so they can write late
+		stream.Close()
+		closed <- 1
 
-		// this write should fail
-		if _, err = stream.Write([]byte("test!")); err == nil {
-			fmt.Println("WROTE FRAME WITHOUT ERROR")
-			t.Errorf("expected error, but not did not receive one")
-			return
+		err, remoteErr, debug := sLocal.Wait()
+		if code, _ := GetError(err); code != PeerEOF {
+			t.Fatalf("session closed with error: %v, expected PeerEOF", err)
 		}
-	}()
-
-	stream, err := sLocal.Accept()
-	if err != nil {
-		t.Fatalf("Failed to accept stream!")
-	}
-
-	// tell the other side that we closed so they can write late
-	stream.Close()
-	closed <- 1
-
-	err, remoteErr, debug := sLocal.Wait()
-	if code, _ := GetError(err); code != PeerEOF {
-		t.Fatalf("session closed with error: %v, expected PeerEOF", err)
-	}
-	remoteCode, _ := GetError(remoteErr)
-	if remoteCode != NoError {
-		t.Fatalf("remote session closed with error code: %v, expected NoError (debug: %s)", remoteCode, debug)
-	}
+		remoteCode, _ := GetError(remoteErr)
+		if remoteCode != NoError {
+			t.Fatalf("remote session closed with error code: %v, expected NoError (debug: %s)", remoteCode, debug)
+		}
+	})
 }

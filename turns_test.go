@@ -381,96 +381,102 @@ func TestOutOfWindowStreamPassesItsTurn(t *testing.T) {
 // Writes behind it still get theirs.
 func TestWriteWaitingForTurnGivesUp(t *testing.T) {
 	t.Parallel()
-	for _, c := range []struct {
-		name  string
-		setup func(st Stream)
-		end   func(t *testing.T, sess Session, st Stream, remote io.Writer)
-		want  error
-	}{
-		{"deadline", func(Stream) {},
-			func(_ *testing.T, _ Session, st Stream, _ io.Writer) {
-				_ = st.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
-			}, writeTimeout},
-		{"close", func(Stream) {},
-			func(_ *testing.T, _ Session, st Stream, _ io.Writer) { _ = st.Close() }, closeError},
-		{"reset", func(Stream) {},
-			func(t *testing.T, _ Session, st Stream, remote io.Writer) {
-				var f frame.Rst
-				if err := f.Pack(frame.StreamId(st.Id()), frame.ErrorCode(StreamCancelled)); err != nil {
-					t.Error(err)
-				}
-				if err := frame.NewFramer(nil, remote).WriteFrame(&f); err != nil {
-					t.Error(err)
-				}
-			}, nil},
-		{"session", func(Stream) {},
-			func(_ *testing.T, sess Session, _ Stream, _ io.Writer) { _ = sess.Close() }, nil},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			t.Parallel()
-			trans, remote := newGateTransport()
-			sess := Client(trans, nil)
-			defer sess.Close()
-			fillSendQueue(t, sess, trans)
+	forEachWriteMode(t, func(t *testing.T, config func(uint32) *Config) {
+		t.Parallel()
+		for _, c := range []struct {
+			name  string
+			setup func(st Stream)
+			end   func(t *testing.T, sess Session, st Stream, remote io.Writer)
+			want  error
+		}{
+			{"deadline", func(Stream) {},
+				func(_ *testing.T, _ Session, st Stream, _ io.Writer) {
+					_ = st.SetWriteDeadline(time.Now().Add(20 * time.Millisecond))
+				}, writeTimeout},
+			{"close", func(Stream) {},
+				func(_ *testing.T, _ Session, st Stream, _ io.Writer) { _ = st.Close() }, closeError},
+			{"reset", func(Stream) {},
+				func(t *testing.T, _ Session, st Stream, remote io.Writer) {
+					var f frame.Rst
+					if err := f.Pack(frame.StreamId(st.Id()), frame.ErrorCode(StreamCancelled)); err != nil {
+						t.Error(err)
+					}
+					if err := frame.NewFramer(nil, remote).WriteFrame(&f); err != nil {
+						t.Error(err)
+					}
+				}, nil},
+			{"session", func(Stream) {},
+				func(_ *testing.T, sess Session, _ Stream, _ io.Writer) { _ = sess.Close() }, nil},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				t.Parallel()
+				trans, remote := newGateTransport()
+				sess := Client(trans, config(0))
+				defer sess.Close()
+				fillSendQueue(t, sess, trans)
 
-			st := openStream(t, sess)
-			c.setup(st)
-			done := waitInTurns(t, sess, st, make([]byte, 4*maxDataFrame))
-			behind := openStream(t, sess)
-			behindDone := waitInTurns(t, sess, behind, make([]byte, 100))
-			bulkBehind := openStream(t, sess)
-			bulkDone := waitInTurns(t, sess, bulkBehind, make([]byte, 2*maxDataFrame))
+				st := openStream(t, sess)
+				c.setup(st)
+				done := waitInTurns(t, sess, st, make([]byte, 4*maxDataFrame))
+				behind := openStream(t, sess)
+				behindDone := waitInTurns(t, sess, behind, make([]byte, 100))
+				bulkBehind := openStream(t, sess)
+				bulkDone := waitInTurns(t, sess, bulkBehind, make([]byte, 2*maxDataFrame))
 
-			c.end(t, sess, st, remote)
-			err := waitDone(t, done, "Write")
-			if err == nil {
-				t.Fatal("Write succeeded")
-			}
-			if c.want != nil && !errors.Is(err, c.want) {
-				t.Fatalf("Write returned %v, want %v", err, c.want)
-			}
-			if c.name == "session" {
+				c.end(t, sess, st, remote)
+				err := waitDone(t, done, "Write")
+				if err == nil {
+					t.Fatal("Write succeeded")
+				}
+				if c.want != nil && !errors.Is(err, c.want) {
+					t.Fatalf("Write returned %v, want %v", err, c.want)
+				}
+				if c.name == "session" {
+					for _, d := range []<-chan error{behindDone, bulkDone} {
+						if err := waitDone(t, d, "Write behind"); err == nil {
+							t.Fatal("Write succeeded on a closed session")
+						}
+					}
+					return
+				}
+				q := &sess.(*session).sq
+				q.mu.Lock()
+				i := turnIndex(q, st)
+				q.mu.Unlock()
+				if i >= 0 {
+					t.Fatalf("Write that gave up still waits for a turn at %d", i)
+				}
+				trans.openGate()
 				for _, d := range []<-chan error{behindDone, bulkDone} {
-					if err := waitDone(t, d, "Write behind"); err == nil {
-						t.Fatal("Write succeeded on a closed session")
+					if err := waitDone(t, d, "Write behind"); err != nil {
+						t.Fatal(err)
 					}
 				}
-				return
-			}
-			q := &sess.(*session).sq
-			q.mu.Lock()
-			i := turnIndex(q, st)
-			q.mu.Unlock()
-			if i >= 0 {
-				t.Fatalf("Write that gave up still waits for a turn at %d", i)
-			}
-			trans.openGate()
-			for _, d := range []<-chan error{behindDone, bulkDone} {
-				if err := waitDone(t, d, "Write behind"); err != nil {
-					t.Fatal(err)
-				}
-			}
-			checkTurnsIdle(t, sess)
-		})
-	}
+				checkTurnsIdle(t, sess)
+			})
+		}
+	})
 }
 
 // A bare FIN never waits for a turn, so closing a stream does not wait on a
 // full send queue.
 func TestCloseWriteDoesNotWaitForTurn(t *testing.T) {
 	t.Parallel()
-	trans, _ := newGateTransport()
-	sess := Client(trans, nil)
-	defer sess.Close()
-	fillSendQueue(t, sess, trans)
-	waitInTurns(t, sess, openStream(t, sess), make([]byte, maxDataFrame))
+	forEachWriteMode(t, func(t *testing.T, config func(uint32) *Config) {
+		t.Parallel()
+		trans, _ := newGateTransport()
+		sess := Client(trans, config(0))
+		defer sess.Close()
+		fillSendQueue(t, sess, trans)
+		waitInTurns(t, sess, openStream(t, sess), make([]byte, maxDataFrame))
 
-	st := openStream(t, sess)
-	done := make(chan error, 1)
-	go func() { done <- st.CloseWrite() }()
-	if err := waitDone(t, done, "CloseWrite"); err != nil {
-		t.Fatal(err)
-	}
+		st := openStream(t, sess)
+		done := make(chan error, 1)
+		go func() { done <- st.CloseWrite() }()
+		if err := waitDone(t, done, "CloseWrite"); err != nil {
+			t.Fatal(err)
+		}
+	})
 }
 
 // Many Writes that give up at random points, while waiting for a turn or
@@ -524,37 +530,40 @@ func TestTurnsEmptyAfterTimeouts(t *testing.T) {
 // passes the turn on: the Writes behind it are not left waiting.
 func TestGivenTurnIsPassedOnWhenWriteGivesUp(t *testing.T) {
 	t.Parallel()
-	trans, _ := newGateTransport()
-	sess := Client(trans, nil)
-	defer sess.Close()
-	fillSendQueue(t, sess, trans)
+	forEachWriteMode(t, func(t *testing.T, config func(uint32) *Config) {
+		t.Parallel()
+		trans, _ := newGateTransport()
+		sess := Client(trans, config(0))
+		defer sess.Close()
+		fillSendQueue(t, sess, trans)
 
-	st := openStream(t, sess)
-	done := waitInTurns(t, sess, st, make([]byte, maxDataFrame))
-	behind := openStream(t, sess)
-	behindDone := waitInTurns(t, sess, behind, make([]byte, maxDataFrame))
+		st := openStream(t, sess)
+		done := waitInTurns(t, sess, st, make([]byte, maxDataFrame))
+		behind := openStream(t, sess)
+		behindDone := waitInTurns(t, sess, behind, make([]byte, maxDataFrame))
 
-	// Give st the turn as the writer would if it had made room, and close
-	// st before it can use the turn.
-	q := &sess.(*session).sq
-	q.mu.Lock()
-	queued := q.queued
-	q.queued = 0
-	q.grantLocked()
-	q.queued = queued
-	given := st.(*stream).turn == turnGranted
-	st.(*stream).closing.Store(true)
-	q.mu.Unlock()
-	if !given {
-		t.Fatal("st was not given the turn")
-	}
-	if err := waitDone(t, done, "Write"); !errors.Is(err, closeError) {
-		t.Fatalf("Write returned %v, want %v", err, closeError)
-	}
+		// Give st the turn as the writer would if it had made room, and close
+		// st before it can use the turn.
+		q := &sess.(*session).sq
+		q.mu.Lock()
+		queued := q.queued
+		q.queued = 0
+		q.grantLocked()
+		q.queued = queued
+		given := st.(*stream).turn == turnGranted
+		st.(*stream).closing.Store(true)
+		q.mu.Unlock()
+		if !given {
+			t.Fatal("st was not given the turn")
+		}
+		if err := waitDone(t, done, "Write"); !errors.Is(err, closeError) {
+			t.Fatalf("Write returned %v, want %v", err, closeError)
+		}
 
-	trans.openGate()
-	if err := waitDone(t, behindDone, "Write behind"); err != nil {
-		t.Fatal(err)
-	}
-	checkTurnsIdle(t, sess)
+		trans.openGate()
+		if err := waitDone(t, behindDone, "Write behind"); err != nil {
+			t.Fatal(err)
+		}
+		checkTurnsIdle(t, sess)
+	})
 }

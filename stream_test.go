@@ -14,67 +14,70 @@ import (
 
 func TestCloseWrite(t *testing.T) {
 	t.Parallel()
+	forEachWriteMode(t, func(t *testing.T, config func(uint32) *Config) {
+		t.Parallel()
 
-	local, remote := newFakeConnPair()
+		local, remote := newFakeConnPair()
 
-	s := Client(local, &Config{NewFramer: debugFramer("CLIENT")})
+		s := Client(local, withFramer(config(0), debugFramer("CLIENT")))
 
-	done := make(chan int)
-	go func() {
-		fr := debugFramer("SERVER")(remote, remote)
-		readFrame := func(ftype frame.Type) frame.Frame {
-			f, err := fr.ReadFrame()
-			if err != nil {
-				t.Errorf("Failed to read next frame: %v", err)
-				return nil
+		done := make(chan int)
+		go func() {
+			fr := debugFramer("SERVER")(remote, remote)
+			readFrame := func(ftype frame.Type) frame.Frame {
+				f, err := fr.ReadFrame()
+				if err != nil {
+					t.Errorf("Failed to read next frame: %v", err)
+					return nil
+				}
+				if f.Type() != ftype {
+					t.Errorf("Wrong frame type. Got %v, expected %v", f.Type(), ftype)
+					return nil
+				}
+				return f
 			}
-			if f.Type() != ftype {
-				t.Errorf("Wrong frame type. Got %v, expected %v", f.Type(), ftype)
-				return nil
+
+			f := readFrame(frame.TypeData)
+			if f.Length() != 10 {
+				t.Errorf("Wrong data length. Got %d, expected %d", f.Length(), 10)
+				return
 			}
-			return f
+			n, _ := io.Copy(ioutil.Discard, f.(*frame.Data).Reader())
+			if n != 10 {
+				t.Errorf("Wrong read size. Got %d, expected %d", n, 10)
+				return
+			}
+
+			f = readFrame(frame.TypeData)
+			if f.Length() != 0 {
+				t.Errorf("Wrong data length. Got %d, expected %d", f.Length(), 0)
+				return
+			}
+			if !f.(*frame.Data).Fin() {
+				t.Errorf("Expected fin flag on final data frame.")
+				return
+			}
+
+			close(done)
+		}()
+
+		str, err := s.OpenStream()
+		if err != nil {
+			t.Fatalf("Failed to open stream: %v", err)
 		}
 
-		f := readFrame(frame.TypeData)
-		if f.Length() != 10 {
-			t.Errorf("Wrong data length. Got %d, expected %d", f.Length(), 10)
-			return
-		}
-		n, _ := io.Copy(ioutil.Discard, f.(*frame.Data).Reader())
-		if n != 10 {
-			t.Errorf("Wrong read size. Got %d, expected %d", n, 10)
-			return
+		_, err = str.Write(make([]byte, 10))
+		if err != nil {
+			t.Fatalf("Failed to write data: %v", err)
 		}
 
-		f = readFrame(frame.TypeData)
-		if f.Length() != 0 {
-			t.Errorf("Wrong data length. Got %d, expected %d", f.Length(), 0)
-			return
-		}
-		if !f.(*frame.Data).Fin() {
-			t.Errorf("Expected fin flag on final data frame.")
-			return
+		err = str.CloseWrite()
+		if err != nil {
+			t.Fatalf("Failed to close write")
 		}
 
-		close(done)
-	}()
-
-	str, err := s.OpenStream()
-	if err != nil {
-		t.Fatalf("Failed to open stream: %v", err)
-	}
-
-	_, err = str.Write(make([]byte, 10))
-	if err != nil {
-		t.Fatalf("Failed to write data: %v", err)
-	}
-
-	err = str.CloseWrite()
-	if err != nil {
-		t.Fatalf("Failed to close write")
-	}
-
-	<-done
+		<-done
+	})
 }
 
 /*
@@ -315,132 +318,141 @@ func TestAcceptorCanWriteAfterSynFin(t *testing.T) {
 
 func TestWriteDeadlineWhileWindowFull(t *testing.T) {
 	t.Parallel()
+	forEachWriteMode(t, func(t *testing.T, config func(uint32) *Config) {
+		t.Parallel()
 
-	tests := []struct {
-		name     string
-		deadline func() time.Time
-	}{
-		{name: "expired before the write", deadline: time.Now},
-		{name: "expires while the write waits", deadline: func() time.Time { return time.Now().Add(50 * time.Millisecond) }},
-	}
-	for _, tc := range tests {
-		tc := tc
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
+		tests := []struct {
+			name     string
+			deadline func() time.Time
+		}{
+			{name: "expired before the write", deadline: time.Now},
+			{name: "expires while the write waits", deadline: func() time.Time { return time.Now().Add(50 * time.Millisecond) }},
+		}
+		for _, tc := range tests {
+			tc := tc
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
 
-			local, remote := newFakeConnPair()
-			go func() { _, _ = io.Copy(io.Discard, remote) }()
-			s := Client(local, &Config{MaxWindowSize: 10})
-			defer s.Close()
+				local, remote := newFakeConnPair()
+				go func() { _, _ = io.Copy(io.Discard, remote) }()
+				s := Client(local, config(10))
+				defer s.Close()
 
-			str, err := s.OpenStream()
-			if err != nil {
-				t.Fatalf("Failed to open stream: %v", err)
-			}
-			if _, err := str.Write(make([]byte, 10)); err != nil {
-				t.Fatalf("Failed to fill the window: %v", err)
-			}
-			if err := str.SetWriteDeadline(tc.deadline()); err != nil {
-				t.Fatalf("Failed to set the write deadline: %v", err)
-			}
+				str, err := s.OpenStream()
+				if err != nil {
+					t.Fatalf("Failed to open stream: %v", err)
+				}
+				if _, err := str.Write(make([]byte, 10)); err != nil {
+					t.Fatalf("Failed to fill the window: %v", err)
+				}
+				if err := str.SetWriteDeadline(tc.deadline()); err != nil {
+					t.Fatalf("Failed to set the write deadline: %v", err)
+				}
 
-			_, err = str.Write([]byte{0})
-			if !errors.Is(err, os.ErrDeadlineExceeded) {
-				t.Fatalf("Write returned %v, expected %v", err, os.ErrDeadlineExceeded)
-			}
-			if code, _ := GetError(err); code != WriteTimeout {
-				t.Fatalf("Write returned %v, expected a WriteTimeout error code", err)
-			}
-			var netErr net.Error
-			if !errors.As(err, &netErr) || !netErr.Timeout() {
-				t.Fatalf("Write returned %v, expected a net.Error that is a timeout", err)
-			}
-		})
-	}
+				_, err = str.Write([]byte{0})
+				if !errors.Is(err, os.ErrDeadlineExceeded) {
+					t.Fatalf("Write returned %v, expected %v", err, os.ErrDeadlineExceeded)
+				}
+				if code, _ := GetError(err); code != WriteTimeout {
+					t.Fatalf("Write returned %v, expected a WriteTimeout error code", err)
+				}
+				var netErr net.Error
+				if !errors.As(err, &netErr) || !netErr.Timeout() {
+					t.Fatalf("Write returned %v, expected a net.Error that is a timeout", err)
+				}
+			})
+		}
+	})
 }
 
 // A Write that is waiting for the remote to grant window must not keep Close
 // waiting behind it, and must fail once the stream is closed.
 func TestCloseUnblocksBlockedWrite(t *testing.T) {
 	t.Parallel()
+	forEachWriteMode(t, func(t *testing.T, config func(uint32) *Config) {
+		t.Parallel()
 
-	c, s := net.Pipe()
-	client, server := Client(c, nil), Server(s, nil)
-	defer client.Close()
-	defer server.Close()
-	go func() {
-		for {
-			if _, err := server.AcceptStream(); err != nil { // accept, never read
-				return
+		c, s := net.Pipe()
+		client, server := Client(c, config(0)), Server(s, nil)
+		defer client.Close()
+		defer server.Close()
+		go func() {
+			for {
+				if _, err := server.AcceptStream(); err != nil { // accept, never read
+					return
+				}
 			}
-		}
-	}()
+		}()
 
-	str, err := client.OpenStream()
-	if err != nil {
-		t.Fatal(err)
-	}
-	wrote := make(chan error, 1)
-	go func() {
-		_, err := str.Write(make([]byte, 1<<20)) // four windows: blocks
-		wrote <- err
-	}()
-	time.Sleep(100 * time.Millisecond)
-
-	closed := make(chan struct{})
-	go func() { _ = str.Close(); close(closed) }()
-	select {
-	case <-closed:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Close blocked behind a Write that is waiting for window")
-	}
-	select {
-	case err := <-wrote:
-		if err == nil {
-			t.Fatal("blocked Write returned nil after Close")
+		str, err := client.OpenStream()
+		if err != nil {
+			t.Fatal(err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Write still blocked after Close")
-	}
+		wrote := make(chan error, 1)
+		go func() {
+			_, err := str.Write(make([]byte, 1<<20)) // four windows: blocks
+			wrote <- err
+		}()
+		time.Sleep(100 * time.Millisecond)
+
+		closed := make(chan struct{})
+		go func() { _ = str.Close(); close(closed) }()
+		select {
+		case <-closed:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Close blocked behind a Write that is waiting for window")
+		}
+		select {
+		case err := <-wrote:
+			if err == nil {
+				t.Fatal("blocked Write returned nil after Close")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Write still blocked after Close")
+		}
+	})
 }
 
 // SetWriteDeadline does not wait for a Write in progress, and the new
 // deadline applies to a Write that is already waiting for window.
 func TestSetWriteDeadlineDuringBlockedWrite(t *testing.T) {
 	t.Parallel()
+	forEachWriteMode(t, func(t *testing.T, config func(uint32) *Config) {
+		t.Parallel()
 
-	local, remote := newFakeConnPair()
-	go func() { _, _ = io.Copy(io.Discard, remote) }()
-	s := Client(local, &Config{MaxWindowSize: 10})
-	defer s.Close()
+		local, remote := newFakeConnPair()
+		go func() { _, _ = io.Copy(io.Discard, remote) }()
+		s := Client(local, config(10))
+		defer s.Close()
 
-	str, err := s.OpenStream()
-	if err != nil {
-		t.Fatalf("Failed to open stream: %v", err)
-	}
-	wrote := make(chan error, 1)
-	go func() {
-		_, err := str.Write(make([]byte, 11)) // one more byte than the window
-		wrote <- err
-	}()
-	time.Sleep(50 * time.Millisecond)
-
-	set := make(chan struct{})
-	go func() {
-		_ = str.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
-		close(set)
-	}()
-	select {
-	case <-set:
-	case <-time.After(2 * time.Second):
-		t.Fatal("SetWriteDeadline blocked behind a Write that is waiting for window")
-	}
-	select {
-	case err := <-wrote:
-		if code, _ := GetError(err); code != WriteTimeout {
-			t.Fatalf("Write returned %v, want a write timeout", err)
+		str, err := s.OpenStream()
+		if err != nil {
+			t.Fatalf("Failed to open stream: %v", err)
 		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("Write still blocked after its deadline passed")
-	}
+		wrote := make(chan error, 1)
+		go func() {
+			_, err := str.Write(make([]byte, 11)) // one more byte than the window
+			wrote <- err
+		}()
+		time.Sleep(50 * time.Millisecond)
+
+		set := make(chan struct{})
+		go func() {
+			_ = str.SetWriteDeadline(time.Now().Add(50 * time.Millisecond))
+			close(set)
+		}()
+		select {
+		case <-set:
+		case <-time.After(2 * time.Second):
+			t.Fatal("SetWriteDeadline blocked behind a Write that is waiting for window")
+		}
+		select {
+		case err := <-wrote:
+			if code, _ := GetError(err); code != WriteTimeout {
+				t.Fatalf("Write returned %v, want a write timeout", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("Write still blocked after its deadline passed")
+		}
+	})
 }

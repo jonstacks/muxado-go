@@ -109,6 +109,10 @@ func (s *stream) Read(buf []byte) (int, error) {
 //   - It calls closeWith() so that all future Read/Write operations will fail
 //   - If the stream receives another STREAM_DATA frame (except an empty one with a FIN)
 //     from the remote side, it will send a STREAM_RST with a CANCELED error code
+//
+// Like CloseWrite, it returns once the FIN is queued, without waiting for it
+// to be written to the transport. A Write in progress gives up; the bytes it
+// has already queued are still sent, ahead of the FIN.
 func (s *stream) Close() error {
 	_ = s.bufImpl.Close()
 	// a Write in progress must not keep Close waiting: tell it to give up,
@@ -152,6 +156,11 @@ func (s *stream) getWriteDeadline() time.Time {
 	return s.writeDeadline
 }
 
+// CloseWrite half-closes the stream: it queues a FIN after whatever this
+// stream has already queued, and later Writes fail. It returns once the FIN is
+// queued, without waiting for it to be written to the transport, so it never
+// waits on a slow or stalled peer. The session still writes it: Session.Close
+// writes what is queued, within the time it allows for its GOAWAY.
 func (s *stream) CloseWrite() error {
 	_, err := s.write([]byte{}, true)
 	return err

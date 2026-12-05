@@ -14,10 +14,13 @@ type Stream interface {
 	// Read reads the next bytes on the stream into the given buffer
 	Read([]byte) (int, error)
 
-	// Closes the stream.
+	// Closes the stream. It does not wait for the FIN that half-closes the
+	// stream to be written to the transport.
 	Close() error
 
 	// Half-closes the stream. Calls to Write will fail after this is invoked.
+	// It returns once the FIN is queued to be sent, without waiting for it to
+	// be written to the transport.
 	CloseWrite() error
 
 	// SetDeadline sets a time after which future Read and Write operations will

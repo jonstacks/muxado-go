@@ -2,6 +2,7 @@ package muxado
 
 import (
 	"encoding/binary"
+	"io"
 	"net"
 )
 
@@ -71,4 +72,13 @@ type typedStream struct {
 
 func (s *typedStream) StreamType() StreamType {
 	return s.streamType
+}
+
+// WriteTo lets io.Copy from a typed stream use the stream's own WriteTo,
+// which a muxado stream has, rather than copy through a buffer.
+func (s *typedStream) WriteTo(w io.Writer) (int64, error) {
+	if wt, ok := s.Stream.(io.WriterTo); ok {
+		return wt.WriteTo(w)
+	}
+	return io.Copy(w, struct{ io.Reader }{s.Stream})
 }

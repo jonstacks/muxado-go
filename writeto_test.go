@@ -469,3 +469,57 @@ func TestWriteToEndsOnClose(t *testing.T) {
 		})
 	}
 }
+
+// io.Copy from a typed stream uses the stream's WriteTo as well.
+func TestTypedStreamWriteTo(t *testing.T) {
+	t.Parallel()
+	c, s := tcpTransport()
+	client := NewTypedStreamSession(Client(c, nil))
+	server := NewTypedStreamSession(Server(s, nil))
+	defer client.Close()
+	defer server.Close()
+
+	payload := bytes.Repeat([]byte("typed stream "), 100000)
+	go func() {
+		str, err := client.OpenTypedStream(7)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_, _ = str.Write(payload)
+		_ = str.CloseWrite()
+	}()
+	str, err := server.AcceptTypedStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if str.StreamType() != 7 {
+		t.Fatalf("stream type %d, want 7", str.StreamType())
+	}
+	if _, ok := str.(io.WriterTo); !ok {
+		t.Fatal("typed stream does not implement io.WriterTo")
+	}
+	var got bytes.Buffer
+	if _, err := io.Copy(&got, str); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got.Bytes(), payload) {
+		t.Fatalf("copied %d bytes, want %d identical bytes", got.Len(), len(payload))
+	}
+
+	// a typed stream over a Stream without WriteTo still copies
+	ts := &typedStream{Stream: &readerStream{Stream: str, r: bytes.NewReader(payload)}}
+	got.Reset()
+	if n, err := ts.WriteTo(&got); err != nil || n != int64(len(payload)) || !bytes.Equal(got.Bytes(), payload) {
+		t.Fatalf("WriteTo over a plain Stream = %d, %v", n, err)
+	}
+}
+
+// readerStream is a Stream whose reads come from r, and which has no
+// WriteTo.
+type readerStream struct {
+	Stream
+	r io.Reader
+}
+
+func (s *readerStream) Read(p []byte) (int, error) { return s.r.Read(p) }

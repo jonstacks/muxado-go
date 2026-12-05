@@ -224,7 +224,7 @@ func (w *waiter) release() {
 func (s *session) queueLocked(f frame.Frame) (uint64, error) {
 	q := &s.sq
 	q.expect = frameHeaderSize + int(f.Length())
-	err := s.framer.WriteFrame(f)
+	err := s.writeFrameToQueue(f)
 	q.expect = 0
 	if err != nil {
 		// Some of the frame may have been queued and cannot be taken
@@ -235,6 +235,19 @@ func (s *session) queueLocked(f frame.Frame) (uint64, error) {
 		}
 	}
 	return q.committed, err
+}
+
+// writeFrameToQueue has the Framer serialize f into the send queue. The
+// Framer can be the application's own (Config.NewFramer), and runs with the
+// queue locked in the sender's goroutine: a panic in it is returned as an
+// error, which ends the session, rather than leave the queue locked.
+func (s *session) writeFrameToQueue(f frame.Frame) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("framer panic: %v", r)
+		}
+	}()
+	return s.framer.WriteFrame(f)
 }
 
 // queued finishes what queueLocked started, with the queue unlocked: it

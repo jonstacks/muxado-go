@@ -706,3 +706,64 @@ func TestGoAwayRetryAfterTimeoutSendsOneFrame(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// panickyFramer panics when asked to write a DATA frame.
+type panickyFramer struct {
+	frame.Framer
+}
+
+func (f panickyFramer) WriteFrame(fr frame.Frame) error {
+	if fr.Type() == frame.TypeData {
+		panic("panickyFramer")
+	}
+	return f.Framer.WriteFrame(fr)
+}
+
+// An application's Framer runs with the send queue locked. If it panics,
+// the session ends with an InternalError rather than being left locked.
+func TestFramerPanicEndsSession(t *testing.T) {
+	t.Parallel()
+	trans := newRecordingTransport()
+	sess := Client(trans, &Config{
+		NewFramer: func(r io.Reader, w io.Writer) frame.Framer {
+			return panickyFramer{frame.NewFramer(r, w)}
+		},
+	})
+	defer sess.Close()
+	str, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := str.Write([]byte("hello"))
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("Write succeeded with a Framer that panics")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Write stuck after the Framer panicked")
+	}
+	dead := make(chan error, 1)
+	go func() {
+		err, _, _ := sess.Wait()
+		dead <- err
+	}()
+	select {
+	case err := <-dead:
+		if code, _ := GetError(err); code != InternalError {
+			t.Fatalf("session died with %v, want InternalError", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("session still alive after the Framer panicked")
+	}
+	// the queue is not left locked
+	q := &sess.(*session).sq
+	if !q.mu.TryLock() {
+		t.Fatal("send queue left locked")
+	}
+	q.mu.Unlock()
+}

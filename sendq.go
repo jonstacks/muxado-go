@@ -458,8 +458,20 @@ func (s *session) waitFlushed(w *waiter, seq uint64, st *stream, dl time.Time) e
 // can, in as few writes as it can. It never waits for more to arrive: what
 // is queued while it is writing goes out in its next write.
 func (s *session) writer() {
-	defer s.recoverPanic("writer()")
 	q := &s.sq
+	defer func() {
+		if r := recover(); r != nil {
+			err := newErr(InternalError, fmt.Errorf("writer() panic: %v", r))
+			// before die, so that its GOAWAY, which nothing is left to
+			// write, does not wait for us
+			q.mu.Lock()
+			if q.err == nil {
+				q.err = err
+			}
+			q.mu.Unlock()
+			_ = s.die(err)
+		}
+	}()
 
 	// A *net.TCPConn can write all the chunks with one writev.
 	_, vectored := s.transport.(*net.TCPConn)

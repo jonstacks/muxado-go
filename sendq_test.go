@@ -767,3 +767,52 @@ func TestFramerPanicEndsSession(t *testing.T) {
 	}
 	q.mu.Unlock()
 }
+
+// panickyTransport panics when written to.
+type panickyTransport struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (t *panickyTransport) Write(p []byte) (int, error) { panic("panickyTransport") }
+
+func (t *panickyTransport) Read(p []byte) (int, error) {
+	<-t.closed
+	return 0, io.EOF
+}
+
+func (t *panickyTransport) Close() error {
+	t.once.Do(func() { close(t.closed) })
+	return nil
+}
+
+// If the writer goroutine panics, the session ends with an InternalError,
+// and does not wait for a GOAWAY that there is no writer left to write.
+func TestWriterPanicEndsSession(t *testing.T) {
+	t.Parallel()
+	sess := Client(&panickyTransport{closed: make(chan struct{})}, nil)
+	defer sess.Close()
+	str, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := str.Write([]byte("hello")); err == nil {
+		t.Fatal("Write succeeded on a transport that panics")
+	}
+	err, _, _ = sess.Wait()
+	if code, _ := GetError(err); code != InternalError {
+		t.Fatalf("session died with %v, want InternalError", err)
+	}
+	// The queue failed with the panic before the session died, so the
+	// session's GOAWAY was never queued to wait for.
+	q := &sess.(*session).sq
+	q.mu.Lock()
+	qerr, goAway := q.err, q.goAwaySeq
+	q.mu.Unlock()
+	if code, _ := GetError(qerr); code != InternalError {
+		t.Fatalf("send queue failed with %v, want InternalError", qerr)
+	}
+	if goAway != 0 {
+		t.Fatal("a GOAWAY was queued with no writer to write it")
+	}
+}

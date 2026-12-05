@@ -33,10 +33,15 @@ const (
 	// for a stream that does not exist, and a FIN by opening streams that
 	// the application accepts and closes.
 	//
-	// WNDINC frames do not count: one is sent for each Read, and a peer
-	// can only send as much as the window credit that it has been sent,
-	// so what they add up to is bounded by the stream's window.
+	// WNDINC frames are not queued this way, so they do not count. A
+	// stream that owes the remote credit is listed once, however many Reads
+	// granted it, and the writer makes its WNDINC frame only as it takes
+	// what is queued to write it: while the transport is not taking any
+	// more, what waits is at most one entry per stream, not frames.
 	maxControlBacklog = 256 << 10
+
+	// maxWindowIncrement is the most credit that one WNDINC frame carries.
+	maxWindowIncrement = 1<<31 - 1
 )
 
 var errControlBacklog = errors.New("peer is not reading: too many control frames queued")
@@ -53,11 +58,12 @@ var errControlBacklog = errors.New("peer is not reading: too many control frames
 type sendQueue struct {
 	mu sync.Mutex
 
-	chunks  [][]byte // queued bytes, oldest first; all chunks but the last are full
-	queued  int      // bytes in chunks
-	control int      // bytes of frames in chunks that count toward maxControlBacklog
-	expect  int      // size of the frame being serialized, to size a new chunk for it
-	err     error    // set once nothing more can be sent
+	chunks  [][]byte  // queued bytes, oldest first; all chunks but the last are full
+	queued  int       // bytes in chunks
+	control int       // bytes of frames in chunks that count toward maxControlBacklog
+	credit  []*stream // streams that owe the remote window credit, each once
+	expect  int       // size of the frame being serialized, to size a new chunk for it
+	err     error     // set once nothing more can be sent
 
 	committed uint64 // bytes ever queued
 	flushed   uint64 // bytes ever written to the transport
@@ -67,6 +73,10 @@ type sendQueue struct {
 	// with mu held, and never refers to the caller's buffer once it is
 	// unlocked.
 	frData frame.Data
+
+	// wndInc is the WNDINC frame that the writer is queueing. It is only
+	// used with mu held.
+	wndInc frame.WndInc
 
 	// Channels to signal when the writer next takes what is queued (and so
 	// makes room), and when it has next written what it took. Each is a
@@ -293,12 +303,10 @@ func (s *session) commitControl(f frame.Frame) (uint64, error) {
 		q.mu.Unlock()
 		return seq, nil
 	}
-	if f.Type() != frame.TypeWndInc {
-		if err := q.chargeControlLocked(frameHeaderSize + int(f.Length())); err != nil {
-			q.mu.Unlock()
-			_ = s.die(err)
-			return 0, err
-		}
+	if err := q.chargeControlLocked(frameHeaderSize + int(f.Length())); err != nil {
+		q.mu.Unlock()
+		_ = s.die(err)
+		return 0, err
 	}
 	seq, err := s.queueLocked(f)
 	if goAway {
@@ -306,6 +314,48 @@ func (s *session) commitControl(f frame.Frame) (uint64, error) {
 	}
 	q.mu.Unlock()
 	return seq, s.queued(err)
+}
+
+// queueCredit asks the writer to announce the window credit that st owes
+// the remote, the next time that it writes. It never waits for the
+// transport. The caller has just raised st.credit from zero, so st is not
+// listed already.
+func (s *session) queueCredit(st *stream) {
+	q := &s.sq
+	q.mu.Lock()
+	if q.err == nil {
+		q.credit = append(q.credit, st)
+	}
+	q.mu.Unlock()
+	q.wakeWriter()
+}
+
+// queueCreditLocked queues a WNDINC frame for the credit that each listed
+// stream owes the remote, and empties the list. The caller holds q.mu.
+// Credit that a stream is granted from here on lists it again.
+func (s *session) queueCreditLocked() error {
+	q := &s.sq
+	var err error
+	for i, st := range q.credit {
+		q.credit[i] = nil
+		if q.err != nil {
+			continue // nothing more can be sent
+		}
+		for c := st.credit.Swap(0); c > 0 && err == nil; {
+			inc := min(c, maxWindowIncrement)
+			if err = q.wndInc.Pack(st.id, uint32(inc)); err != nil {
+				err = newErr(InternalError, fmt.Errorf("failed to pack WNDINC frame: %v", err))
+				if q.err == nil {
+					q.err = err
+				}
+				break
+			}
+			_, err = s.queueLocked(&q.wndInc)
+			c -= inc
+		}
+	}
+	q.credit = q.credit[:0]
+	return err
 }
 
 // sendData queues buf, and a FIN if fin, as DATA frames for st, and waits
@@ -480,6 +530,14 @@ func (s *session) writer() {
 
 	for {
 		q.mu.Lock()
+		// Credit is put in frames only now, as late as it can be, so that
+		// however many Reads granted it since the last write, each stream
+		// sends one WNDINC.
+		if err := s.queueCreditLocked(); err != nil {
+			q.mu.Unlock()
+			_ = s.die(err)
+			return
+		}
 		chunks, n := q.chunks, q.queued
 		q.chunks, q.queued, q.control = spare, 0, 0
 		q.roomWaiters = signal(q.roomWaiters, &q.roomGen)

@@ -367,3 +367,125 @@ func TestWindowIsEnforcedAgainstAnnouncedCredit(t *testing.T) {
 		}
 	}
 }
+
+// wndIncs parses the frames in b and returns the increment of each WNDINC
+// for stream id, skipping everything else.
+func wndIncs(t *testing.T, b []byte, id frame.StreamId) (incs []uint32) {
+	t.Helper()
+	fr := frame.NewFramer(bytes.NewReader(b), io.Discard)
+	for {
+		f, err := fr.ReadFrame()
+		if err == io.EOF {
+			return incs
+		}
+		if err != nil {
+			t.Fatalf("parsing what was written: %v", err)
+		}
+		switch f := f.(type) {
+		case *frame.WndInc:
+			if f.StreamId() == id {
+				incs = append(incs, f.WindowIncrement())
+			}
+		case *frame.Data:
+			if _, err := io.Copy(io.Discard, f.Reader()); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+// waitForWndIncs waits until the transport has been sent want WNDINC frames
+// for stream id, and returns their increments.
+func waitForWndIncs(t *testing.T, trans *recordingTransport, id frame.StreamId, want int) []uint32 {
+	t.Helper()
+	for start := time.Now(); ; time.Sleep(time.Millisecond) {
+		incs := wndIncs(t, bytes.Join(trans.recorded(), nil), id)
+		if len(incs) >= want {
+			return incs
+		}
+		if time.Since(start) > 5*time.Second {
+			t.Fatalf("got WNDINC increments %v, want %d of them", incs, want)
+		}
+	}
+}
+
+// Granting credit never waits for the transport, and credit granted while
+// the writer is busy goes out in one WNDINC frame, with none of it lost.
+func TestWindowUpdatesMergeWhileWriterBusy(t *testing.T) {
+	t.Parallel()
+	trans := newRecordingTransport()
+	sess := Client(trans, nil).(*session)
+	defer sess.Close()
+	s, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	str := s.(*stream)
+
+	// occupy the writer inside the transport
+	trans.hold()
+	done := make(chan error, 1)
+	go func() {
+		_, err := str.Write([]byte("hello"))
+		done <- err
+	}()
+	for len(trans.recorded()) == 0 {
+		time.Sleep(time.Millisecond)
+	}
+
+	total := 0
+	for i := 1; i <= 100; i++ {
+		str.sendWindowUpdate(uint32(i))
+		total += i
+	}
+	sess.sq.mu.Lock()
+	listed := len(sess.sq.credit)
+	sess.sq.mu.Unlock()
+	if listed != 1 {
+		t.Fatalf("stream listed %d times for 100 window updates, want once", listed)
+	}
+
+	trans.release()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	incs := waitForWndIncs(t, trans, str.id, 1)
+	if len(incs) != 1 || int(incs[0]) != total {
+		t.Fatalf("got WNDINC increments %v, want one of %d", incs, total)
+	}
+	if c := str.credit.Load(); c != 0 {
+		t.Fatalf("%d credit left owed after it was sent", c)
+	}
+
+	// once it has been sent, new credit is announced again
+	str.sendWindowUpdate(7)
+	incs = waitForWndIncs(t, trans, str.id, 2)
+	if len(incs) != 2 || incs[1] != 7 {
+		t.Fatalf("got WNDINC increments %v, want a second one of 7", incs)
+	}
+}
+
+// More credit than fits in one WNDINC frame is split, not truncated.
+func TestWindowUpdateSplitsOversizedCredit(t *testing.T) {
+	t.Parallel()
+	trans := newRecordingTransport()
+	sess := Client(trans, nil).(*session)
+	defer sess.Close()
+	s, err := sess.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	str := s.(*stream)
+
+	const credit = 2*maxWindowIncrement + 12345
+	str.credit.Store(credit)
+	sess.queueCredit(str)
+	incs := waitForWndIncs(t, trans, str.id, 3)
+	var sum uint64
+	for _, inc := range incs {
+		sum += uint64(inc)
+	}
+	if len(incs) != 3 || sum != credit {
+		t.Fatalf("got increments %v totalling %d, want 3 totalling %d", incs, sum, uint64(credit))
+	}
+}

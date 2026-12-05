@@ -39,6 +39,7 @@ type stream struct {
 	deadlineMu     sync.Mutex     // protects writeDeadline; never held while blocking
 	writeDeadline  time.Time      // deadline for writes
 	closing        atomic.Bool    // Close() has been called: abandon a Write in progress
+	credit         atomic.Uint64  // window credit owed to the remote and not yet in a WNDINC frame
 	finSent        bool           // a FIN has been queued (protected by writer)
 	sqReg          waitReg        // where the window channel waits on the send queue (protected by the session's sq.mu)
 	windowSize     uint32         // max window size
@@ -52,6 +53,7 @@ type sessionPrivate interface {
 	writeFrame(frame.Frame, time.Time) error
 	writeFrameAsync(frame.Frame) error
 	sendData(st *stream, buf []byte, fin bool) (int, error)
+	queueCredit(st *stream)
 	die(error) error
 	removeStream(frame.StreamId)
 }
@@ -296,14 +298,16 @@ func (s *stream) wait(sess *session, w *waiter, queued bool) error {
 	return w.wait(sess, kick, s.getWriteDeadline())
 }
 
-// sendWindowUpdate sends a window increment frame
-// with the given increment
+// sendWindowUpdate tells the remote that it may send inc more bytes.
+//
+// It does not send a frame. It adds inc to what the stream owes the remote,
+// and if nothing was owed yet, asks the session's writer to announce it.
+// The writer makes one WNDINC frame of everything owed when it next writes
+// to the transport, so credit granted by several Reads in the meantime goes
+// out in one frame, and a Read never waits for the transport.
 func (s *stream) sendWindowUpdate(inc uint32) {
-	// send a window update
-	var wndinc frame.WndInc
-	if err := wndinc.Pack(s.id, inc); err != nil {
-		_ = s.session.die(newErr(InternalError, fmt.Errorf("failed to pack WNDINC frame: %v", err)))
-		return
+	if s.credit.Add(uint64(inc)) == uint64(inc) {
+		// nothing was owed, so the writer does not know about this stream
+		s.session.queueCredit(s)
 	}
-	_ = s.session.writeFrameAsync(&wndinc)
 }

@@ -23,7 +23,7 @@ test:
 	) &&) true
 
 lint:
-	@echo "[lint] ." && golangci-lint run ./... --tests=false
+	@echo "[lint] ." && golangci-lint run ./...
 	@echo "[lint] ./benchmarks" && (cd ./benchmarks && golangci-lint run ./...)
 
 tidy:

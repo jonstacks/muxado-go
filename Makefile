@@ -11,4 +11,4 @@ test:
 	go test -v -race -cover -timeout 2m ./...
 
 lint:
-	golangci-lint run . --tests=false
+	golangci-lint run ./... --tests=false
